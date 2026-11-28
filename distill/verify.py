@@ -575,7 +575,16 @@ def _coverage_tokens(text: str) -> set[str]:
 
 
 def _plain_coverage_unit(value: str) -> str:
-    value = re.sub(r"<!--.*?-->", " ", value)
+    visible = []
+    cursor = 0
+    while (start := value.find("<!--", cursor)) != -1:
+        end = value.find("-->", start + 4)
+        if end == -1:
+            break
+        visible.append(value[cursor:start])
+        cursor = end + 3
+    visible.append(value[cursor:])
+    value = " ".join(visible)
     value = re.sub(r"\[([^\]]+)\]\([^)]+\)", r"\1", value)
     value = re.sub(r"[`*_~]", "", value)
     return re.sub(r"\s+", " ", value).strip(" -\t")
