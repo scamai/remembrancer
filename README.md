@@ -254,6 +254,8 @@ flowchart TD
 
 ## Get help
 
+Start with `python3 scripts/doctor.py` from the repository folder. It checks Python, Git, `config.json` and the memory folders, and prints a fix for each problem. It changes nothing, and never prints a setting's value or a note. Add `--mcp` to check the MCP server's packages, or `--mcp-http` to check the HTTP transport and its proxy secret. It exits 0 when ready, 2 when only first-setup steps such as creating `config.json` remain, and 1 when something needs repair. With Docker, once `config.json` exists, run `docker compose run --rm remembrancer doctor`. Check the HTTP server with `docker compose run --rm http doctor --mcp-http`, because only that service gets the secret.
+
 - **The demo returns no matches for `dana`.** Run from the repository root. Check that `config.json` exists, that `dana` has `eng`, and that `context/INDEX.md` was created. The sample config allows proposed notes to appear in queries.
 - **`demo-repo` already exists.** If the fixture finished, reuse it and run the remaining commands. Ingest skips commits it has already seen. If fixture creation stopped partway through, start in a fresh checkout.
 - **The client cannot start the MCP server.** Check the absolute paths to `.venv/bin/python` and `mcp/server.py` and install the dependencies in that same environment. Then reconnect and call `remembrancer_whoami`.

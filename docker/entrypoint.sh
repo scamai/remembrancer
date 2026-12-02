@@ -16,6 +16,12 @@ Usage: docker compose run --rm remembrancer <command>
   mcp                    the MCP server over stdio (docker compose run --rm -T ...)
   mcp-http               the MCP server over streamable HTTP on port 8790, for a team
                          behind a reverse proxy (compose's http profile; SECURITY.md)
+  doctor [--mcp|--mcp-http] [--json]
+                         check Python, git, config.json and the memory folders, and
+                         say how to fix what is wrong. compose needs config.json to
+                         start; docker run remembrancer:local doctor works without it.
+                         --mcp-http: run it in the http service, which has the secret.
+                         Exit 0 ready, 1 something to repair, 2 not set up yet
   help                   this text
 
 Any other command runs as given, inside /app.
@@ -27,11 +33,14 @@ cmd=${1:-help}
 case "$cmd" in
   help|-h|--help)
     usage; exit 0 ;;
+  doctor)
+    exec python scripts/doctor.py "$@" ;;
 esac
 
 if [ ! -f config.json ]; then
   echo "No config.json in /app. Create one next to compose.yaml first:" >&2
   echo "  cp config.example.json config.json" >&2
+  echo "The doctor command checks the rest of the setup." >&2
   exit 2
 fi
 
