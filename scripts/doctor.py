@@ -580,15 +580,16 @@ def check_mcp(report: Report, http: bool) -> None:
     if stateless and stateless.lower() not in STATELESS_WORDS:
         report.add(FAIL, "mcp-http", f"{STATELESS_ENV} is set to a value the server does not accept, "
                    "so it refuses to start.", f"Set {STATELESS_ENV} to 1 or 0, or unset it.")
-    secret = os.environ.get(PROXY_SECRET, "").strip()
-    if len(secret) < MIN_SECRET:
-        report.add(FAIL, "mcp-http", f"{PROXY_SECRET} is {'unset' if not secret else 'shorter than 32 characters'}; "
+    credential_length = len(os.environ.get(PROXY_SECRET, "").strip())
+    if credential_length < MIN_SECRET:
+        reason = "unset" if credential_length == 0 else "shorter than 32 characters"
+        report.add(FAIL, "mcp-http", f"REMEMBRANCER_MCP_PROXY_SECRET is {reason}; "
                    "the HTTP server refuses to start without it.",
-                   f"Put {PROXY_SECRET}=<32+ random characters> in .env next to compose.yaml, or export it. "
+                   "Put REMEMBRANCER_MCP_PROXY_SECRET=<32+ random characters> in .env next to compose.yaml, or export it. "
                    "Compose hands it only to the http service, so check there: "
                    "docker compose run --rm http doctor --mcp-http")
     else:
-        report.add(OK, "mcp-http", f"{PROXY_SECRET} is set (32+ characters; not shown).")
+        report.add(OK, "mcp-http", "REMEMBRANCER_MCP_PROXY_SECRET is set (32+ characters; not shown).")
 
 
 # ─── Output ──────────────────────────────────────────────────────────────────
