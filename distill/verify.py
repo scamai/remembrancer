@@ -575,7 +575,16 @@ def _coverage_tokens(text: str) -> set[str]:
 
 
 def _plain_coverage_unit(value: str) -> str:
-    value = re.sub(r"<!--.*?-->", " ", value)
+    visible = []
+    cursor = 0
+    while (start := value.find("<!--", cursor)) != -1:
+        end = value.find("-->", start + 4)
+        if end == -1:
+            break
+        visible.append(value[cursor:start])
+        cursor = end + 3
+    visible.append(value[cursor:])
+    value = " ".join(visible)
     value = re.sub(r"\[([^\]]+)\]\([^)]+\)", r"\1", value)
     value = re.sub(r"[`*_~]", "", value)
     return re.sub(r"\s+", " ", value).strip(" -\t")
@@ -595,14 +604,88 @@ def _table_separator(line: str) -> bool:
     return bool(cells) and all(re.fullmatch(r":?-{3,}:?", cell) for cell in cells)
 
 
+_FENCE_MARKERS = ("```", "~~~")
+
+
+def _join_visible_parts(parts: list[str]) -> str:
+    visible = parts[:1]
+    has_text = bool(parts[0].strip())
+    for part in parts[1:]:
+        if has_text:
+            visible.extend((" ", part))
+        else:
+            # Keep the line's original indentation before its first visible word.
+            suffix = part.lstrip()
+            visible.append(suffix)
+            has_text = bool(suffix)
+    return "".join(visible)
+
+
+def _visible_body_lines(body: str) -> list[tuple[str, str]]:
+    """Split ``body`` into logical lines with complete HTML comments removed.
+
+    Returns ``(text, kind)`` pairs: ``"fence"`` for fence markers and fenced
+    content (kept verbatim; a comment there is literal code), ``"comment"``
+    for a line whose only content was a comment, ``"text"`` otherwise.  A
+    comment may span lines; the text before it and after its ``-->`` stays on
+    one logical line.  A ``<!--`` with no later ``-->`` is left visible, as
+    :func:`_plain_coverage_unit` does for titles, so an unclosed comment can
+    never hide the rest of the body from coverage.
+
+    Linear time: every ``find`` resumes past the previous match, and once no
+    ``-->`` remains the scan for comments stops for good.
+    """
+    text = "\n".join(body.splitlines())
+    if not text:
+        return []
+    out: list[tuple[str, str]] = []
+    in_fence = False
+    can_close = True
+    pos = 0
+    length = len(text)
+    while pos <= length:
+        line_end = text.find("\n", pos)
+        if line_end == -1:
+            line_end = length
+        raw = text[pos:line_end]
+        stripped = raw.strip()
+        if in_fence or stripped.startswith(_FENCE_MARKERS):
+            if stripped.startswith(_FENCE_MARKERS):
+                in_fence = not in_fence
+            out.append((raw, "fence"))
+            pos = line_end + 1
+            continue
+        parts: list[str] = []
+        cursor = pos
+        hidden = False
+        while can_close:
+            start = text.find("<!--", cursor, line_end)
+            if start == -1:
+                break
+            end = text.find("-->", start + 4)
+            if end == -1:
+                can_close = False
+                break
+            parts.append(text[cursor:start])
+            hidden = True
+            cursor = end + 3
+            if cursor > line_end:
+                line_end = text.find("\n", cursor)
+                if line_end == -1:
+                    line_end = length
+        parts.append(text[cursor:line_end])
+        visible = _join_visible_parts(parts)
+        out.append((visible, "comment" if hidden and not visible.strip() else "text"))
+        pos = line_end + 1
+    return out
+
+
 def _body_material_candidates(body: str) -> list[str]:
     """Extract every potentially factual, user-visible Markdown surface."""
-    lines = body.splitlines()
+    lines = _visible_body_lines(body)
     candidates: list[str] = []
     block: list[str] = []
     block_kind = ""
-    in_fence = False
-    in_comment = False
     table_headers: list[str] = []
 
     def flush() -> None:
@@ -613,26 +696,20 @@ def _body_material_candidates(body: str) -> list[str]:
         block = []
         block_kind = ""
 
-    for index, raw_line in enumerate(lines):
+    for index, (raw_line, kind) in enumerate(lines):
         stripped = raw_line.strip()
-        if stripped.startswith(("```", "~~~")):
-            flush()
-            in_fence = not in_fence
-            continue
-        if in_fence:
-            # Config, query output, and diagram/code labels are rendered and can
-            # be used in an answer.  Treat each physical line as authoritative;
-            # examples that lack direct source evidence safely remain review-only.
-            if stripped:
+        if kind == "fence":
+            if stripped.startswith(_FENCE_MARKERS):
+                flush()
+            elif stripped:
+                # Config, query output, and diagram/code labels are rendered and
+                # can be used in an answer.  Treat each physical line as
+                # authoritative; examples that lack direct source evidence
+                # safely remain review-only.
                 candidates.append(stripped)
             continue
-        if in_comment:
-            if "-->" in stripped:
-                in_comment = False
-            continue
-        if stripped.startswith("<!--"):
+        if kind == "comment":
             flush()
-            in_comment = "-->" not in stripped
             continue
         if not stripped:
             flush()
@@ -669,7 +746,7 @@ def _body_material_candidates(body: str) -> list[str]:
 
         if "|" in stripped:
             flush()
-            next_line = lines[index + 1].strip() if index + 1 < len(lines) else ""
+            next_line = lines[index + 1][0].strip() if index + 1 < len(lines) else ""
             # Keep empty cells so a later value cannot slide under the wrong
             # header ("Iris | | Alice" must still mean Owner: Alice).
             cells = [cell.strip() for cell in stripped.strip("|").split("|")]
