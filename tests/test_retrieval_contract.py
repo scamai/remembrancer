@@ -65,6 +65,30 @@ def _rewrite_index_metadata(index_path: Path, mutate) -> None:
     index_path.write_text("\n".join(lines) + "\n")
 
 
+def test_indexed_supersession_uses_both_visible_endpoints(tmp_path, monkeypatch):
+    _config(tmp_path, identities={"reviewer": ["eng"], "guest": []})
+    old_source = "git:" + "a" * 40
+    new_source = "git:" + "b" * 40
+    _write(tmp_path, name="old-plan", provenance=[old_source])
+    _write(tmp_path, name="new-plan", provenance=[new_source], acl=["eng"],
+           state="proposed", body="Updated plan.\n\n[[supersedes:old-plan]]")
+    _review(tmp_path, "new-plan", "verified")
+    root = str(tmp_path)
+    regen_index(str(tmp_path / "context"))
+    monkeypatch.setattr(Q, "load_notes", lambda *a, **k: pytest.fail("fresh index fell back"))
+
+    current = Q.search("shared retrieval phrase", identity="reviewer", root=root)
+    assert [row["name"] for row in current] == ["new-plan"]
+    assert new_source in current[0]["provenance"]
+    assert old_source not in current[0]["provenance"]
+
+    guest, = Q.search("shared retrieval phrase", identity="guest", root=root)
+    assert guest["name"] == "old-plan"
+    history = Q.search("shared retrieval phrase", identity="reviewer", root=root,
+                       include_history=True)
+    assert {row["name"] for row in history} == {"old-plan", "new-plan"}
+
+
 def test_fresh_domain_indexes_discover_candidates_without_full_parse(tmp_path, monkeypatch):
     match_path = _write(tmp_path, name="matching-note", description="quasar launch decision")
     miss_path = _write(tmp_path, name="unrelated-note", description="ordinary status update")
