@@ -533,9 +533,9 @@ def _build_superseded_set(
     notes: list,
     human_audit: HumanTrustAudit | None = None,
 ) -> set[str]:
-    """Return targets of active supersession edges from caller-visible heads.
+    """Return targets of active supersession edges in the caller's visible notes.
 
-    Callers must pass only heads visible to the acting identity.  The shared
+    Callers must pass both visible endpoints of each edge.  The shared
     lifecycle predicate additionally requires explicit ``state: verified``;
     proposed, invalid, rejected, tombstoned, and legacy state-less heads do
     not change current truth.
@@ -813,7 +813,7 @@ def _load_index_records(
 ) -> dict[str, Note] | None:
     """Load and validate selected note files from a fresh index snapshot.
 
-    Only candidates and supersession heads are opened.  Any mismatch requests a
+    Only candidates and required validation records are opened.  Any mismatch requests a
     full fallback; retrieval never silently trusts an inconsistent index row.
     """
     loaded: dict[str, Note] = {}
@@ -981,8 +981,8 @@ def _rank_index_snapshot(
 ) -> list[tuple[Note, float]] | None:
     """Rank through a complete fresh index, loading only rows that can surface.
 
-    The index contains no note bodies.  Supersession-head files are opened to
-    verify their ACL and typed links before they may hide another note.
+    The index contains no note bodies.  Both supersession endpoints are opened
+    to verify the edge and its ACLs before it may hide another note.
     ``None`` means an inconsistency was found and the caller must full-scan.
     """
     repo_root = os.path.dirname(os.path.abspath(context_dir))
@@ -996,6 +996,11 @@ def _rank_index_snapshot(
     ambiguous_names = {name for name, count in name_counts.items() if count > 1}
 
     head_records = [record for record in records if record.supersedes]
+    target_names = {name for record in head_records for name in record.supersedes}
+    edge_records = {record.path: record for record in head_records}
+    edge_records.update(
+        (record.path, record) for record in records if record.name in target_names
+    )
     # Source/producer lifecycle validity is dual-bound to append-only journals
     # and deliberately is not self-attested by index metadata.  Load every row
     # carrying such a control before the *first* eligibility pass; otherwise a
@@ -1006,19 +1011,17 @@ def _rank_index_snapshot(
         for record in records
         if record.source_retirement or record.producer_lifecycle
     ]
-    preload_by_path = {
-        record.path: record for record in (*head_records, *control_records)
-    }
+    preload_by_path = {**edge_records, **{record.path: record for record in control_records}}
     loaded = _load_index_records(
         context_dir, list(preload_by_path.values()), verification_audit)
     if loaded is None:
         return None
-    visible_heads = [
+    visible_edge_notes = [
         loaded[record.path]
-        for record in head_records
+        for record in edge_records.values()
         if record.name not in ambiguous_names and visible(loaded[record.path], grants)
     ]
-    edge_targets = _build_superseded_set(visible_heads, human_audit)
+    edge_targets = _build_superseded_set(visible_edge_notes, human_audit)
 
     eligible_records = [
         record
