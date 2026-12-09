@@ -567,6 +567,83 @@ def _append_human_trust_row(root: str, row: dict) -> None:
         os.close(state_descriptor)
 
 
+def sign_human_trust_row(
+    root: str,
+    *,
+    action: str,
+    name: str,
+    identity: str,
+    previous_state: str,
+    target_state: str,
+    reason: str,
+    content_fingerprint: str,
+    expected_existing_sha256: str,
+) -> tuple[dict, dict | None]:
+    """Sign one new human trust journal row with the attended UI credential.
+
+    Returns the row and the approval block the note must embed (``None`` for
+    a transition to ``proposed``).  Needs ``REMEMBRANCER_APPROVAL_PRIVATE_KEY``
+    matching the configured verifier, like every trust transition.
+    """
+    private_key, key_id = _approval_private_key(root)
+    approval_id = secrets.token_hex(32)
+    row = {
+        "ts": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "action": action,
+        "note": name,
+        "identity": identity,
+        "from": previous_state,
+        "to": target_state,
+        "reason": str(reason or ""),
+        "approval_version": HUMAN_APPROVAL_VERSION,
+        "approval_id": approval_id,
+        "content_fingerprint": content_fingerprint,
+        "expected_existing_sha256": expected_existing_sha256,
+        "key_id": key_id,
+    }
+    row["signature"] = base64.b64encode(
+        private_key.sign(_signed_row_bytes(row))
+    ).decode("ascii")
+    approval = None
+    if target_state in HUMAN_TRUST_STATES:
+        approval = {
+            "version": HUMAN_APPROVAL_VERSION,
+            "approval_id": approval_id,
+            "content_fingerprint": content_fingerprint,
+            "identity": identity,
+            "state": target_state,
+            "key_id": key_id,
+            "signature": row["signature"],
+        }
+    return row, approval
+
+
+def authorize_human_trust_identity(config: Any, identity: Any, note_acl: list) -> None:
+    """Raise ``PermissionError`` unless ``identity`` may change this note's trust.
+
+    The identity must be a configured approver, be mapped in ``identities``,
+    and, for a note with an ACL, hold one of its labels.  The file journal
+    (:func:`_record_human_trust_transition`) and the opt-in note-store
+    decision log both call this one rule.
+    """
+    if not isinstance(config, dict):
+        raise PermissionError("cannot authorize human trust against malformed config")
+    trust = config.get("trust") or {}
+    identities = config.get("identities") or {}
+    if not isinstance(trust, dict) or not isinstance(identities, dict):
+        raise PermissionError("cannot authorize human trust against malformed config")
+    approvers = trust.get("approver_identities", [])
+    grants = identities.get(identity, []) if isinstance(identity, str) else []
+    if (
+        not isinstance(approvers, list)
+        or identity not in approvers
+        or identity not in identities
+        or not isinstance(grants, list)
+        or (note_acl and not set(note_acl).intersection(str(value) for value in grants))
+    ):
+        raise PermissionError("identity is not authorized for this trust transition")
+
+
 def _record_human_trust_transition(
     note: Any,
     *,
@@ -597,23 +674,7 @@ def _record_human_trust_transition(
         raise PermissionError(
             "cannot authorize human trust against malformed config"
         ) from exc
-    if not isinstance(config, dict):
-        raise PermissionError("cannot authorize human trust against malformed config")
-    trust = config.get("trust") or {}
-    identities = config.get("identities") or {}
-    if not isinstance(trust, dict) or not isinstance(identities, dict):
-        raise PermissionError("cannot authorize human trust against malformed config")
-    approvers = trust.get("approver_identities", [])
-    grants = identities.get(identity, []) if isinstance(identity, str) else []
-    note_acl = list(getattr(note, "acl", None) or [])
-    if (
-        not isinstance(approvers, list)
-        or identity not in approvers
-        or identity not in identities
-        or not isinstance(grants, list)
-        or (note_acl and not set(note_acl).intersection(str(value) for value in grants))
-    ):
-        raise PermissionError("identity is not authorized for this trust transition")
+    authorize_human_trust_identity(config, identity, list(getattr(note, "acl", None) or []))
     if (
         _NOTE_NAME_RE.fullmatch(name) is None
         or action not in _HUMAN_ACTION_STATE
@@ -663,36 +724,18 @@ def _record_human_trust_transition(
             _seal=_TRUST_WRITE_SEAL,
         )
 
-    private_key, key_id = _approval_private_key(root)
-    approval_id = secrets.token_hex(32)
-    row = {
-        "ts": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
-        "action": action,
-        "note": name,
-        "identity": identity,
-        "from": previous_state,
-        "to": target_state,
-        "reason": str(reason or ""),
-        "approval_version": HUMAN_APPROVAL_VERSION,
-        "approval_id": approval_id,
-        "content_fingerprint": current,
-        "expected_existing_sha256": expected_existing_sha256,
-        "key_id": key_id,
-    }
-    row["signature"] = base64.b64encode(
-        private_key.sign(_signed_row_bytes(row))
-    ).decode("ascii")
-    approval = None
-    if target_state in HUMAN_TRUST_STATES:
-        approval = {
-            "version": HUMAN_APPROVAL_VERSION,
-            "approval_id": approval_id,
-            "content_fingerprint": current,
-            "identity": identity,
-            "state": target_state,
-            "key_id": key_id,
-            "signature": row["signature"],
-        }
+    row, approval = sign_human_trust_row(
+        root,
+        action=action,
+        name=name,
+        identity=identity,
+        previous_state=previous_state,
+        target_state=target_state,
+        reason=reason,
+        content_fingerprint=current,
+        expected_existing_sha256=expected_existing_sha256,
+    )
+    approval_id = row["approval_id"]
     _append_human_trust_row(root, row)
     note.approval = approval
     note._human_trust_audit_match = target_state in HUMAN_TRUST_STATES

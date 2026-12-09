@@ -135,6 +135,29 @@ def pipeline_mutation_lock(root: str, *, blocking: bool = False):
 
 
 @contextmanager
+def pipeline_lock_owned_by_caller(root: str):
+    """Mark ``pipeline.lock`` held for this thread; the caller ALREADY holds the flock.
+
+    For a process that took the lock through its own descriptor (the isolated
+    runner's ``_PipelineLock``) and then runs library code that guards itself
+    with :func:`pipeline_mutation_lock` or checks
+    :func:`pipeline_mutation_lock_held`. Without the mark, that code opens a
+    second descriptor, and flock reports the pipeline busy against the
+    process's own lock. Re-entrant; the mark is removed on exit.
+    """
+    lock_path = os.path.join(os.path.abspath(root), "state", "pipeline.lock")
+    held = getattr(_LOCAL, "held", {})
+    held[lock_path] = int(held.get(lock_path, 0)) + 1
+    _LOCAL.held = held
+    try:
+        yield
+    finally:
+        held[lock_path] -= 1
+        if held[lock_path] <= 0:
+            held.pop(lock_path, None)
+
+
+@contextmanager
 def artifact_publish_lock(root: str, *, blocking: bool = True):
     """Serialize artifact publishes against EACH OTHER — never against nightly.
 

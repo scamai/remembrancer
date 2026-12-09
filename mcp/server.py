@@ -472,7 +472,7 @@ _COMMON_TIMING_FIELDS = (
     "response_ts",        # ISO-8601 UTC, ms: the handler returned its response
     "mcp_total_ms",       # handler start -> response, wall clock
     "duration_ms",        # the retrieval core alone (search(): its own number)
-    "path",               # index | fallback | recovery (search); full_load
+    "path",               # index | fallback | recovery | note_store (search); full_load
     "audit_loads",        # verification-audit loads during the call
     "audit_ms",           # wall time inside those loads
     "contested_scan_ms",  # wall time inside the contested-label index
@@ -484,6 +484,13 @@ TIMING_FIELDS: dict[str, tuple[str, ...]] = {
     "remembrancer_search": _COMMON_TIMING_FIELDS + ("workspace_ms", "k"),
     "remembrancer_timeline": _COMMON_TIMING_FIELDS + ("k",),
     "remembrancer_get_note": _COMMON_TIMING_FIELDS,
+}
+# Written only when the call set them: a file-backed search has no note store.
+#   note_store_truncated  the opt-in note-version store (retrieval.note_store)
+#                         scored more matches than it passes to the gates, and
+#                         cut the lowest scores
+OPTIONAL_TIMING_FIELDS: dict[str, tuple[str, ...]] = {
+    "remembrancer_search": ("note_store_truncated",),
 }
 # A caller names itself with this header (HTTP) or REMEMBRANCER_CALLER (stdio and
 # in-process). The tag is a claim used only to classify telemetry; it never
@@ -614,6 +621,8 @@ def _flush_read_call(record: dict[str, Any]) -> None:
     row = dict(extra or {})
     fields = TIMING_FIELDS.get(tool) or CALL_TIMING_FIELDS[tool]
     row.update({field: record.get(field) for field in fields})
+    row.update({field: record[field] for field in OPTIONAL_TIMING_FIELDS.get(tool, ())
+                if field in record})
     _write_audit(tool, identity, query, n_results, row, root=root)
 
 
@@ -961,6 +970,12 @@ def _note_to_summary(note: Any, contested_root: Optional[str] = None) -> dict[st
     freshness = g("freshness")
     if freshness:
         row["freshness"] = freshness
+    # Rows served from the opt-in note-version store (retrieval.note_store)
+    # carry the served version and its citations; file-backed rows never do.
+    for key in ("snippet", "citations", "note_version"):
+        value = g(key)
+        if value:
+            row[key] = value
     memory = g("memory")
     if memory:
         row["memory"] = memory
@@ -991,12 +1006,18 @@ def _note_body(note: Any) -> str:
 
 # --- fallback retrieval (remembrancerlib direct) ------------------------------------
 def _fallback_load_notes(root: Optional[str] = None) -> list[Any]:
-    """Load L2 notes directly via remembrancerlib when retrieve/ is unavailable."""
+    """Load L2 notes directly via remembrancerlib when retrieve/ is unavailable.
+
+    The note half of ``remembrancer_timeline`` and the graph's evidence resolution
+    read through here.  An empty list is the fail-closed answer."""
+    root = os.path.abspath(root or ROOT)
     try:
         from remembrancerlib import load_notes  # type: ignore
-        return load_notes(os.path.join(os.path.abspath(root or ROOT), "context"))
+        return load_notes(os.path.join(root, "context"))
     except Exception:
         return []
+
+
 
 
 def _fallback_search(query: str, identity: Optional[str], k: int,
@@ -1227,6 +1248,8 @@ def _get_note_call(name: str, as_identity: Optional[str],
         # Present only when the note's latest audit row contradicts a claim;
         # the reader gets the dispute and its evidence, not a hidden note.
         **({"contested": summary["contested"]} if summary.get("contested") else {}),
+        # Only a note served from the opt-in note-version store has these.
+        **{key: summary[key] for key in ("citations", "note_version") if key in summary},
     }
 
 
@@ -1940,28 +1963,44 @@ def _do_remember(fact: str, supersedes: Optional[str], entities: Optional[list],
                  domain: Optional[str], identity: Optional[str],
                  source: Optional[str] = None,
                  root: Optional[str] = None) -> dict[str, Any]:
-    """Add or edit a company memory. Wraps ``retrieve.query.remember``.
+    """Add or edit a company memory. Wraps ``retrieve.query.remember_or_queue``.
 
     Returns ``{path, supersedes}`` on success, or ``{path: "", reason}`` when
-    gating prevents writing (file_back disabled or fact too short).
+    gating prevents writing (file_back disabled or fact too short). While a
+    pipeline run holds the lock it returns ``{path: "", queued: true, idem_key,
+    lands: "next pipeline run", duplicate, supersedes}`` instead of an error
+    (plan item 7a): the call waits on disk and that run writes and publishes it.
     """
     effective_root = root if root is not None else ROOT
     with _audited_call("remembrancer_remember", identity, root=effective_root) as call:
         call.counts["correction"] = bool(supersedes)
         q = _retrieve_module()
-        if q is None or not hasattr(q, "remember"):
+        if q is None or not hasattr(q, "remember_or_queue"):
             call.outcome = "error:unavailable"
             return {"path": "", "reason": "retrieve.query.remember not available"}
         try:
             with call.core():
-                path = q.remember(fact, supersedes=supersedes,
-                                  entities=list(entities or []), domain=domain,
-                                  identity=identity, source=source,
-                                  root=effective_root)
+                result = q.remember_or_queue(
+                    fact, supersedes=supersedes, entities=list(entities or []),
+                    domain=domain, identity=identity, source=source,
+                    root=effective_root,
+                )
         except Exception as exc:
             call.fail(exc)
             return {"path": "", "reason": f"remember error: {exc}"}
 
+        if result.get("queued"):
+            call.outcome = "queued"
+            call.counts["duplicate"] = bool(result.get("duplicate"))
+            return {
+                "path": "",
+                "queued": True,
+                "idem_key": result["idem_key"],
+                "lands": result["lands"],
+                "duplicate": bool(result.get("duplicate")),
+                "supersedes": supersedes,
+            }
+        path = result.get("path") or ""
         if not path:
             call.refuse(_file_back_refusal(q, fact, effective_root))
             return {"path": "", "reason": "gated: file_back disabled or fact too short"}
@@ -2411,6 +2450,19 @@ def _build_server(host: Optional[str] = None, port: Optional[int] = None,
         human/cron step commits it. Gated by ``retrieval.file_back`` in
         ``config.json`` (returns ``{path: ""}`` when disabled or the fact is below
         ``min_chars``). On success returns ``{path: <abs path>, supersedes: <name|None>}``.
+
+        QUEUED — while the memory pipeline is running (it holds its lock for most
+        of the day) the call is not refused. It waits up to 2 s for a brief
+        holder to let go and then writes at once; if the lock is still held it
+        returns
+        ``{path: "", queued: true, idem_key: <sha256>, lands: "next pipeline run",
+        duplicate: <bool>, supersedes: <name|None>}``: the fact is saved on disk
+        and the next pipeline run writes the note as you, with today's date,
+        and publishes it. Do NOT retry a queued call: the same call again only
+        returns the same ``idem_key`` with ``duplicate: true``. A queued fact is
+        not searchable until that run finishes. The same checks (access,
+        ``file_back``, the note being corrected) run before queueing and again
+        when the run writes it.
 
         ATTRIBUTION — every write is labeled with WHO and WHERE it came from:
         • ``by:<identity>`` is stamped automatically from the server-verified MCP
