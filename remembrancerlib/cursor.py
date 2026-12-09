@@ -13,6 +13,10 @@ import fcntl
 import tempfile
 
 
+class CursorConflictError(RuntimeError):
+    """Another writer advanced or cleared a cursor while its source was fetched."""
+
+
 class Cursors:
     def __init__(self, path: str = "state/cursors.json"):
         self.path = path

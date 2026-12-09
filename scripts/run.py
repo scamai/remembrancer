@@ -1,12 +1,14 @@
 #!/usr/bin/env python3
 """Local pipeline orchestrator — the runtime (no CI/CD). ingest -> guard -> distill."""
-import argparse, os, sys
+import argparse, json, os, sys
+from importlib.util import find_spec
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from ingest.git_events import GitConnector
 from distill import engine as distiller
 from remembrancerlib import Cursors, iter_events, pipeline_mutation_lock, regen_index
+from remembrancerlib.storage_config import event_store_target
 from remembrancerlib.verification_audit import rotate_verification_audit_if_full
-from tools.corpus_guard import inspect as guard_corpus
+from tools.corpus_guard import ensure_empty_checkpoint, inspect as guard_corpus
 
 #: The audit distill appends each verdict to (``distill/engine.py``).
 VERIFICATION_AUDIT = os.path.join("state", "verification.jsonl")
@@ -29,21 +31,6 @@ def _rotate_full_audit(root="."):
         print(f"[run] sealed verification audit segment {sealed}", file=sys.stderr)
     return sealed
 
-
-def _ensure_empty_checkpoint(root="."):
-    checkpoint = os.path.join(root, "state", "event_validation_checkpoint.json")
-    if os.path.exists(checkpoint):
-        return
-    events = os.path.join(root, "events")
-    os.makedirs(events, exist_ok=True)
-    if any(name.endswith(".jsonl") and os.path.getsize(os.path.join(events, name))
-           for name in os.listdir(events)):
-        raise RuntimeError(
-            "non-empty event store has no validation checkpoint; attended bootstrap required"
-        )
-    result = guard_corpus(root, bootstrap_checkpoint=True)
-    if not result["ok"]:
-        raise RuntimeError("empty event checkpoint bootstrap failed: " + "; ".join(result["errors"]))
 
 def _event_ids(root="."):
     events = os.path.join(root, "events")
@@ -72,14 +59,40 @@ def main():
     ap.add_argument("--ingest-git", nargs="*", action="append", default=None,
                     help="Repo paths to ingest. Bare flag (no paths) ingests the "
                          "config.json `monorepos` via auto-maintained mirrors.")
-    ap.add_argument("--no-distill", action="store_true")
+    ap.add_argument("--no-distill", action="store_true",
+                    help="Skip note generation. Use this for ingestion into a separate event store.")
     ap.add_argument("--lint", action="store_true")
     ap.add_argument("--rebuild", action="store_true",
                     help="Ignore distill watermark and reprocess all events.")
     args = ap.parse_args()
+    config = {}
+    if args.ingest_git is not None and os.path.exists("config.json"):
+        try:
+            with open("config.json", encoding="utf-8") as handle:
+                config = json.load(handle)
+        except (UnicodeError, json.JSONDecodeError):
+            ap.error("config.json must be a valid JSON object.")
+        if not isinstance(config, dict):
+            ap.error("config.json must be a JSON object.")
+    store_spec = config.get("event_store")
+    separate_store = False
+    if store_spec in ("file", "files"):
+        store_spec = None
+    if store_spec:
+        try:
+            backend, target = event_store_target(store_spec)
+            separate_store = backend != "files" or os.path.realpath(target) != os.path.realpath("events")
+        except (TypeError, ValueError):
+            ap.error("Invalid Git event_store configuration. Check its backend and destination.")
+        if separate_store and not args.no_distill:
+            ap.error("Git ingestion targets a separate event store. Distillation and search read "
+                     "the workspace events directory. Add --no-distill for ingestion only, or "
+                     "select the workspace file store to produce searchable notes.")
+        if separate_store and find_spec("remembrancerlib.event_store") is None:
+            ap.error("This installation supports only the workspace file store for Git ingestion.")
     with pipeline_mutation_lock(".", blocking=True):
         _rotate_full_audit(".")
-        _ensure_empty_checkpoint(".")
+        ensure_empty_checkpoint(".")
         # A rebuild reprocesses every event, so it needs no catch-up pass.
         catch_up = args.ingest_git is not None and not args.no_distill and not args.rebuild
         before = _event_ids(".") if catch_up else set()
@@ -89,15 +102,13 @@ def main():
                 for repo in repos:
                     # GitConnector expects config with "repos" (list of dicts with
                     # "path"), not a bare "repo" string key — adapt accordingly.
-                    GitConnector({"repos": [{"path": repo}]}, events_dir="events").run()
+                    repo_config = {"repos": [{"path": repo}]}
+                    if store_spec:
+                        repo_config["event_store"] = store_spec
+                    GitConnector(repo_config, events_dir="events").run()
             else:
                 # Config-driven: ingest the config.json `monorepos` (the nightly path;
                 # git_events.py maintains bare mirror clones under state/git_mirrors/).
-                import json
-                config = {}
-                if os.path.exists("config.json"):
-                    with open("config.json") as f:
-                        config = json.load(f)
                 if config.get("repos") or config.get("monorepos"):
                     GitConnector(config, events_dir="events").run()
                 else:
@@ -118,7 +129,10 @@ def main():
             from lint import engine as linter
             linter.run(root=".")
         regen_index("context")
-    print("[run] pipeline complete")
+    if separate_store:
+        print("[run] Git ingestion complete in the configured event store (ingestion only)")
+    else:
+        print("[run] pipeline complete")
 
 if __name__ == "__main__":
     main()

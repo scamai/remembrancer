@@ -55,6 +55,12 @@ class Event:
         )
 
 
+#: What ``event_text`` puts where it clipped the middle of a long payload.
+#: Prompt-side consumers (``distill.consolidate``) treat it as a hard boundary:
+#: it is a rendering artifact, never evidence.
+OMITTED_MIDDLE_MARKER = "…[middle omitted]…"
+
+
 def event_text(event: Event | dict, max_chars: int | None = None) -> str:
     """Return one source-agnostic text view used by distill and retrieval.
 
@@ -88,7 +94,7 @@ def event_text(event: Event | dict, max_chars: int | None = None) -> str:
     # items that appear late in long Slack/Gmail payloads.  Preserve both ends
     # and make the omission explicit; callers that need to conclude "absent"
     # must separately account for the incomplete middle.
-    marker = "\n…[middle omitted]…\n"
+    marker = f"\n{OMITTED_MIDDLE_MARKER}\n"
     if max_chars <= len(marker) + 2:
         return result[:max_chars]
     available = max_chars - len(marker)

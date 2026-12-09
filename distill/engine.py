@@ -57,6 +57,7 @@ try:
         durable_replace_json,
         source_retirement_valid,
     )
+    from remembrancerlib.note import MAX_DESCRIPTION_CHARS
     from distill.entities import (
         EntityResolver,
         registry_types,
@@ -64,7 +65,7 @@ try:
         emit_proposals,
     )
     from distill.llm import LLMClient, llm_requirement
-    from distill.consolidate import consolidate, grounded_evidence_quotes
+    from distill.consolidate import consolidate, grounded_event_quotes
     from remembrancerlib.source_lifecycle import (
         _record_source_retirement,
     )
@@ -92,6 +93,7 @@ except ImportError:  # pragma: no cover - script-relative fallback
         durable_replace_json,
         source_retirement_valid,
     )
+    from remembrancerlib.note import MAX_DESCRIPTION_CHARS
     from distill.entities import (
         EntityResolver,
         registry_types,
@@ -99,7 +101,7 @@ except ImportError:  # pragma: no cover - script-relative fallback
         emit_proposals,
     )
     from distill.llm import LLMClient, llm_requirement
-    from distill.consolidate import consolidate, grounded_evidence_quotes
+    from distill.consolidate import consolidate, grounded_event_quotes
     from remembrancerlib.source_lifecycle import (
         _record_source_retirement,
     )
@@ -652,6 +654,8 @@ class Cluster:
     # Registry-authoritative note domain for the deterministic path, set by
     # _decide_and_apply (None = no external registry entity -> use cl.domain).
     _reg_domain: str | None = None
+    # Validated Slack revisions used to prove which narrative the source owns.
+    slack_v3_history: dict[str, Event] = field(default_factory=dict)
 
     @property
     def acl(self) -> list[str]:
@@ -1579,13 +1583,18 @@ def cluster_mutable_events(
         if (lineage := _mutable_source_lineage(event))
     }
     if requested_lineages:
+        from ingest.slack_contract_v3 import thread_v3_lineage
+
         lineage_ids: dict[str, list[str]] = {
             lineage: [] for lineage in requested_lineages
         }
+        slack_v3_history: dict[str, dict[str, Event]] = defaultdict(dict)
         for event in history:
             lineage = _mutable_source_lineage(event)
             if lineage in lineage_ids and event.id not in lineage_ids[lineage]:
                 lineage_ids[lineage].append(event.id)
+                if event.source == "slack" and thread_v3_lineage(event) == lineage:
+                    slack_v3_history[lineage][event.id] = event
         for cluster in clusters:
             lineages = {
                 lineage
@@ -1598,6 +1607,8 @@ def cluster_mutable_events(
                 for lineage in sorted(lineages)
                 for event_id in lineage_ids.get(lineage, [])
             ]
+            if len(lineages) == 1:
+                cluster.slack_v3_history = slack_v3_history.get(cluster.source_lineages[0], {})
     return clusters, len(events) - len(current_events)
 
 
@@ -2144,6 +2155,59 @@ def _description(cl: Cluster) -> str:
     return concise_description(line, fallback=f"{cl.domain} activity")
 
 
+def _current_slack_v3_snapshot(cl: Cluster) -> Event | None:
+    if len(cl.events) != 1 or not cl.slack_v3_history:
+        return None
+    latest, = _latest_mutable_snapshots(list(cl.slack_v3_history.values()))
+    if latest.id == cl.events[0].id and latest.payload.get("deleted") is not True:
+        return latest
+    return None
+
+
+def _slack_source_text(text: str) -> str:
+    # Slack can quote wiki-link syntax, including governed lifecycle edges.
+    return text.replace("[[", "［［").replace("]]", "］］")
+
+
+def _slack_narrative(event: Event) -> str:
+    """Render from immutable source text so later passes can prove ownership."""
+    text = " ".join(event.payload["text"].split())
+    narrative = concise_description(text)
+    if event.payload["reply_count"] and len(text) > MAX_DESCRIPTION_CHARS:
+        tail = text[-(MAX_DESCRIPTION_CHARS - 1):].lstrip()
+        narrative = f"{narrative}\n\nSlack thread excerpt: …{tail}"
+    return _slack_source_text(narrative)
+
+
+def _refreshed_slack_body(cl: Cluster, note: Note, current: Event) -> str | None:
+    """Replace only a proven deterministic narrative in an owned draft."""
+    cited = set(note.provenance or [])
+    if (
+        note.state != "proposed"
+        or note.source_lineages != cl.source_lineages
+        or not cited
+        or not cited.issubset(cl.slack_v3_history)
+    ):
+        return None
+    if current.id in cited:
+        return None
+
+    original = cl.slack_v3_history[note.provenance[0]]
+    narrative, marker, trail = note.body.partition("\n\nDistilled from:\n")
+    if not marker or not trail.startswith(f"- `{original.id}` (slack) "):
+        return None
+
+    previous, = _latest_mutable_snapshots([
+        event for event_id, event in cl.slack_v3_history.items() if event_id in cited
+    ])
+    # Pre-fix notes kept the first render while updating only metadata. New
+    # renders can be regenerated from the previously filed immutable snapshot.
+    legacy = _description(Cluster(cl.key, [original], entities=note.entities))
+    if narrative not in (legacy, _slack_narrative(original), _slack_narrative(previous)):
+        return None
+    return _slack_narrative(current) + marker + trail
+
+
 def _body(
     cl: Cluster, description: str, links: list[str], valid_names: set[str] | None = None
 ) -> str:
@@ -2152,6 +2216,8 @@ def _body(
     for ev in cl.events:
         t = _event_text(ev)
         t = (t[:100] + "…") if len(t) > 100 else t
+        if ev.id in cl.slack_v3_history:
+            t = _slack_source_text(t)
         lines.append(f"- `{ev.id}` ({ev.source}) {t}".rstrip())
     if links:
         if valid_names is not None:
@@ -3631,7 +3697,11 @@ def _apply_create(
         for name in links
         if name in current and acl_can_reveal(cl.acl, notes_by_name[name].acl)
     ]
-    body = _body(cl, desc, links, current)
+    slack = _current_slack_v3_snapshot(cl)
+    if slack is not None:
+        desc = _slack_source_text(desc)
+    narrative = _slack_narrative(slack) if slack is not None else desc
+    body = _body(cl, narrative, links, current)
 
     # Registry type is authoritative for the folder when set; else the cluster's
     # source/subject domain.
@@ -3986,6 +4056,22 @@ def _apply_update(
         note.body,
     )
     added = [p for p in cl.provenance_ids if p not in note.provenance]
+    human_authored = any(str(item).startswith("by:") for item in note.provenance)
+    if added and not human_authored:
+        slack = _current_slack_v3_snapshot(cl)
+        stale_slack = (
+            slack is None and len(cl.events) == 1 and cl.events[0].id in cl.slack_v3_history
+        )
+        if not stale_slack:
+            description = _description(cl)
+            if slack is not None:
+                description = _slack_source_text(description)
+                refreshed_body = _refreshed_slack_body(cl, note, slack)
+                if refreshed_body is not None:
+                    note = copy.deepcopy(note)
+                    note.body = refreshed_body
+            # Retrieval ranks the current summary above the append-only evidence trail.
+            note.description = description
     note.provenance = note.provenance + added
     note.source_lineages = list(
         dict.fromkeys(
@@ -4002,13 +4088,6 @@ def _apply_update(
         if c not in note.components:
             note.components.append(c)
     note.acl = new_acl
-    # Retrieval intentionally ranks name + description, not the append-only
-    # evidence trail.  Keep the newest distilled truth in description whenever
-    # this cluster contributes new immutable evidence.  A human-authored memory
-    # (``by:`` provenance) remains authoritative and is never silently rewritten.
-    human_authored = any(str(item).startswith("by:") for item in note.provenance)
-    if added and not human_authored:
-        note.description = _description(cl)
     # extend body with a dated provenance trail for the new events
     if added:
         trail = "\n".join(f"- `{p}`" for p in added)
@@ -4371,10 +4450,10 @@ def _apply_decision(
         )
     # Weak-model blast-radius gate: factual actions require grounded evidence.
     cluster_ids = {ev.id for ev in cl.events}
-    source_text = "\n".join(_event_text(ev) for ev in cl.events)
+    # The same prompt lines parse_consolidation grounded against.
     evidence_ids = set(getattr(decision, "evidence_event_ids", None) or [])
-    evidence_quotes = grounded_evidence_quotes(
-        getattr(decision, "evidence_quotes", None) or [], source_text
+    evidence_quotes = grounded_event_quotes(
+        getattr(decision, "evidence_quotes", None) or [], cl.events
     )
     if (
         not evidence_ids
@@ -4666,7 +4745,7 @@ def _commit_prepared_verification(
     import govern
     from distill.verify import VerificationResult, _audit_result
     from distill.confidence import compute_confidence
-    from lint.engine import contradictions_by_note
+    from lint.engine import find_contradictions
     from remembrancerlib import verification_content_fingerprint
 
     note = notes_by_name.get(prepared.note_name)
@@ -4727,7 +4806,7 @@ def _commit_prepared_verification(
             content_fingerprint=current_fingerprint,
         )
     contradicted = bool(
-        contradictions_by_note(list(notes_by_name.values())).get(note.name)
+        find_contradictions(list(notes_by_name.values()), involving=note.name)
     )
     note.confidence = compute_confidence(
         note, vres=vres, contradicted=contradicted, stale_days=stale_days

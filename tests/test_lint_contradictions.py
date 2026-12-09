@@ -77,6 +77,40 @@ class TestFindContradictions:
         assert find_contradictions([a, b]) == []
 
 
+def test_target_query_matches_full_graph_and_only_scores_incident_pairs(monkeypatch):
+    from lint import engine
+
+    notes = [
+        make_note("alpha", description="API enabled", entities=[" org:acme "],
+                  body="[[contradicts:alpha]] [[contradicts:missing]]"),
+        make_note("beta", description="API disabled", entities=["ORG:ACME"]),
+        make_note("incoming", body="[[contradicts:alpha]]"),
+        make_note("third", description="API enabled", entities=["org:acme"]),
+        make_note("fourth", body="[[contradicts:third]]"),
+        make_note("retired", body="[[contradicts:alpha]]"),
+        make_note("report", description="API disabled", entities=["org:acme"]),
+        make_note("duplicate", body="[[contradicts:alpha]]"),
+        make_note("duplicate"),
+    ]
+    notes[5].state = "superseded"
+    notes[6].type = "contradiction"
+    full = find_contradictions(notes)
+    assert full == [("alpha", "beta"), ("alpha", "incoming"), ("beta", "third"),
+                    ("fourth", "third")]
+    examined = []
+    predicate = engine._same_entity_antonym
+
+    def record(left, right):
+        examined.append((left.name, right.name))
+        return predicate(left, right)
+
+    monkeypatch.setattr(engine, "_same_entity_antonym", record)
+    for name in {note.name for note in notes} | {"missing", ""}:
+        examined.clear()
+        assert find_contradictions(notes, involving=name) == [pair for pair in full if name in pair]
+        assert all(name in pair for pair in examined)
+
+
 class TestWriteContradictionNotes:
     def test_closed_validator_replays_authenticated_sources_and_dual_binds_success(
         self, tmp_path,

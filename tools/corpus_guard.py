@@ -303,6 +303,24 @@ def inspect(root: str, *, since: str | None = None, max_new_events: int = 5000,
     }
 
 
+def ensure_empty_checkpoint(root: str) -> None:
+    """Initialize a new store before append, under the caller's pipeline lock."""
+    events = os.path.join(root, "events")
+    if os.path.exists(event_validation_checkpoint_path(events)):
+        return
+    os.makedirs(events, exist_ok=True)
+    if any(
+        name.endswith(".jsonl") and os.path.getsize(os.path.join(events, name))
+        for name in os.listdir(events)
+    ):
+        raise RuntimeError(
+            "non-empty event store has no validation checkpoint; attended bootstrap required"
+        )
+    result = inspect(root, bootstrap_checkpoint=True)
+    if not result["ok"]:
+        raise RuntimeError("empty event checkpoint bootstrap failed: " + "; ".join(result["errors"]))
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--root", default=ROOT)

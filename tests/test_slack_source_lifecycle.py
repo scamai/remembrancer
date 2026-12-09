@@ -1,5 +1,10 @@
-"""Closed Slack deletion/restoration flows through governed source lifecycle."""
+"""Closed Slack revisions through the governed source lifecycle."""
 from __future__ import annotations
+
+import json
+from pathlib import Path
+
+import pytest
 
 from distill import engine
 from ingest.slack_contract import snapshot_revision as snapshot_revision_v2
@@ -7,9 +12,10 @@ from ingest.slack_contract_v3 import (
     snapshot_revision,
     source_occurred_at,
 )
-from remembrancerlib import Event, Note, append_events, load_notes
+from remembrancerlib import Event, Note, append_events, load_notes, write_note
 from remembrancerlib import source_lifecycle as lifecycle
 from remembrancerlib.verification import verification_content_fingerprint
+from retrieve.query import get_note, promote, search
 from tests.event_validation_helpers import guarded_run
 
 
@@ -20,6 +26,9 @@ def _snapshot(
     observed: str,
     channel: str = "engineering",
     channel_id: str = "C1",
+    replies: tuple[str, ...] = (),
+    acl: tuple[str, ...] = ("eng",),
+    entities: tuple[str, ...] = (),
 ) -> Event:
     thread_ts = "30.000"
     if deleted:
@@ -39,9 +48,9 @@ def _snapshot(
         }
     else:
         payload = {
-            "text": f"[#{channel}] {text}",
-            "reply_count": 0,
-            "message_count": 1,
+            "text": f"[#{channel}] " + "\n".join((text, *replies)),
+            "reply_count": len(replies),
+            "message_count": 1 + len(replies),
             "snapshot_complete": True,
             "snapshot_format": "thread-v3",
             "resolution_reactions": [],
@@ -60,8 +69,8 @@ def _snapshot(
         occurred_at=occurred_at,
         payload=payload,
         provenance=provenance,
-        acl=["eng"],
-        entities=[],
+        acl=list(acl),
+        entities=list(entities),
     )
     provenance["revision"] = revision
     return Event(
@@ -71,9 +80,152 @@ def _snapshot(
         occurred_at=occurred_at,
         ingested_at=observed,
         payload=payload,
-        acl=["eng"],
+        acl=list(acl),
+        entities=list(entities),
         provenance=provenance,
     )
+
+
+@pytest.mark.parametrize("long_thread", [False, True])
+def test_slack_late_reply_refreshes_body_and_preserves_history(tmp_path, long_thread):
+    root = str(tmp_path)
+    events = str(tmp_path / "events")
+    (tmp_path / "config.json").write_text(json.dumps({
+        "identities": {"engineer": ["eng"], "designer": ["design"], "guest": []},
+        "trust": {"hide_verification_failures": False},
+    }), encoding="utf-8")
+    message = "Caldera deployment resolved drift."
+    if long_thread:
+        message += " Root context for the deployment." * 10
+    original = _snapshot(message, observed="2026-07-15T12:00:00Z")
+    unrelated = _snapshot(
+        "Marigold palette released swatches.", observed="2026-07-15T12:01:00Z",
+        channel="design", channel_id="C2", acl=("design",),
+    )
+    assert append_events([original, unrelated], events) == 2
+    guarded_run(engine, root=root, use_llm=False)
+    name = search("Caldera", identity="engineer", root=root)[0]["name"]
+    design_name = search("Marigold", identity="designer", root=root)[0]["name"]
+    design_before = get_note(design_name, identity="designer", root=root, full=True)
+
+    late = "Zirconium latch passed the rollback check."
+    final = "Cerulean latch replaced Zirconium verification."
+    quoted = f"{late} [[supersedes:{design_name}]]"
+    first_reply = _snapshot(message, observed="2026-07-15T13:00:00Z", replies=(quoted,))
+    stale = _snapshot(message, observed="2026-07-15T12:30:00Z", replies=("Old observation.",))
+    second_reply = _snapshot(message, observed="2026-07-15T14:00:00Z", replies=(quoted, final))
+    expected = [original.id]
+    for snapshot, reply in ((first_reply, late), (stale, late), (second_reply, final)):
+        assert append_events([snapshot], events) == 1
+        expected.append(snapshot.id)
+        guarded_run(engine, root=root, use_llm=False)
+        assert search("Caldera", identity="engineer", root=root)[0]["name"] == name
+        current = get_note(name, identity="engineer", root=root, full=True)
+        narrative, history = current["body"].split("\n\nDistilled from:\n", 1)
+        assert reply in narrative
+        assert f"［［supersedes:{design_name}］］" in narrative
+        assert "[[supersedes:" not in current["body"]
+        if not long_thread:
+            assert reply in current["description"]
+        assert current["provenance"] == expected
+        assert all(event_id in history for event_id in expected)
+
+    assert get_note(design_name, identity="designer", root=root, full=True)["body"] == design_before["body"]
+    for identity in ("guest", "designer"):
+        assert search("Caldera", identity=identity, root=root) == []
+        assert get_note(name, identity=identity, root=root, full=True) is None
+    assert get_note(name, identity="engineer", root=root, full=True)["acl"] == ["eng"]
+
+    owner = next(note for note in load_notes(str(tmp_path / "context")) if note.name == name)
+    assert owner.typed_links == []
+    path = Path(owner.path)
+    before = path.read_bytes()
+    assert append_events([second_reply], events) == 0
+    guarded_run(engine, root=root, use_llm=False, only_events=[second_reply])
+    assert path.read_bytes() == before
+
+    rebuild = tmp_path / "rebuild"
+    rebuild.mkdir()
+    (rebuild / "config.json").write_bytes((tmp_path / "config.json").read_bytes())
+    assert append_events([original, unrelated, first_reply, stale, second_reply], str(rebuild / "events")) == 5
+    guarded_run(engine, root=str(rebuild), use_llm=False, rebuild=True)
+    rebuilt_name = search("Caldera", identity="engineer", root=str(rebuild))[0]["name"]
+    rebuilt = get_note(rebuilt_name, identity="engineer", root=str(rebuild), full=True)
+    assert rebuilt["body"].split("\n\nDistilled from:\n", 1)[0] == narrative
+
+
+@pytest.mark.parametrize("legacy", [False, True])
+def test_slack_replies_refresh_after_snapshot_entities_change(tmp_path, legacy):
+    events = str(tmp_path / "events")
+    context = str(tmp_path / "context")
+    message = "Caldera deployment resolved drift."
+    amber = "org:amber-team"
+    blue = "org:blue-team"
+    initial = _snapshot(message, observed="2026-07-15T12:00:00Z", entities=(amber,))
+    first = "The rollback passed."
+    second = "The patch shipped."
+    later = _snapshot(
+        message, observed="2026-07-15T13:00:00Z", replies=(first,), entities=(blue,),
+    )
+    newest = _snapshot(
+        message, observed="2026-07-15T14:00:00Z", replies=(first, second), entities=(blue,),
+    )
+    assert append_events([initial], events) == 1
+    guarded_run(engine, root=str(tmp_path), use_llm=False)
+    owner, = load_notes(context)
+    assert owner.entities == [amber]
+    if legacy:
+        _, marker, trail = owner.body.partition("\n\nDistilled from:\n")
+        assert owner.description.endswith(" (amber-team)")
+        owner.body = owner.description + marker + trail
+        write_note(owner, context)
+
+    for snapshot, reply in ((later, first), (newest, second)):
+        assert append_events([snapshot], events) == 1
+        guarded_run(engine, root=str(tmp_path), use_llm=False)
+        note, = load_notes(context)
+        assert note.name == owner.name
+        assert note.entities == [amber, blue]
+        assert reply in note.body.split("\n\nDistilled from:\n", 1)[0]
+        assert reply in note.description
+
+
+@pytest.mark.parametrize("approved", [False, True])
+def test_slack_late_reply_preserves_edited_or_approved_narrative(tmp_path, approved):
+    root = str(tmp_path)
+    events = str(tmp_path / "events")
+    context = str(tmp_path / "context")
+    (tmp_path / "config.json").write_text(json.dumps({
+        "identities": {"engineer": ["eng"]},
+        "trust": {"approver_identities": ["engineer"]},
+    }), encoding="utf-8")
+    text = "Caldera deployment resolved drift."
+    initial = _snapshot(text, observed="2026-07-15T12:00:00Z")
+    assert append_events([initial], events) == 1
+    guarded_run(engine, root=root, use_llm=False)
+    owner, = load_notes(context)
+    assert owner.state == "proposed"
+    if approved:
+        assert promote(owner.name, identity="engineer", root=root)["ok"]
+    else:
+        owner.body = "Human edited this narrative.\n\n" + owner.body
+        write_note(owner, context)
+    path = Path(owner.path)
+    before = path.read_bytes()
+
+    late = _snapshot(text, observed="2026-07-15T13:00:00Z", replies=("Zirconium rollback succeeded.",))
+    assert append_events([late], events) == 1
+    guarded_run(engine, root=root, use_llm=False)
+    notes = {note.name: note for note in load_notes(context)}
+    if approved:
+        assert path.read_bytes() == before
+        successor, = [note for note in notes.values() if note.name != owner.name]
+        assert successor.state == "proposed"
+        assert late.id in successor.provenance and successor.acl == ["eng"]
+    else:
+        updated = notes[owner.name]
+        assert updated.body.startswith(owner.body.rstrip() + "\n\nUpdate ")
+        assert late.id in updated.provenance and updated.acl == ["eng"]
 
 
 def _legacy_v2_deletion(*, observed: str) -> Event:
