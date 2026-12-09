@@ -6,7 +6,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "remembrancer"
-version = "0.1.0a0"
+version = "0.1.1a0"
 description = "Event-sourced memory for a team: ingest git history, distill it into notes, and serve them over MCP with per-identity access control."
 requires-python = ">=3.12"
 

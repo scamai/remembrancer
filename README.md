@@ -3,7 +3,7 @@
 Give your team's AI agents a searchable record of what changed and why. Remembrancer turns Git commits into local notes with source citations and serves them over [MCP](https://modelcontextprotocol.io). Each agent sees the notes its identity can read.
 
 > [!NOTE]
-> [**v0.1.0-alpha**](https://github.com/scamai/remembrancer/releases/tag/v0.1.0-alpha) ingests Git and stores memory as local files. The quick start and Docker path are tested on Linux with Python 3.12. [See alpha limits](#limits-of-v01).
+> [**v0.1.1-alpha**](https://github.com/scamai/remembrancer/releases/tag/v0.1.1-alpha) ingests Git and stores memory as local files. The quick start and Docker path are tested on Linux with Python 3.12. [See alpha limits](#limits-of-v01).
 
 [Try the demo](#run-the-demo-with-python) · [Use Docker](#docker-demo) · [Index your Git repositories](#your-own-repositories) · [Connect an agent](#connect-an-agent) · [Get help](#get-help)
 
@@ -141,7 +141,7 @@ python3 ingest/git_events.py --repo ~/code/billing --event-store 'postgres:host=
 
 The pipeline runs on your machine. It reaches the network only when you configure it to. It mirrors repositories specified by URL, by `owner/name` without a local checkout, or through `git_org`. With an LLM key set, distillation sends the commits it processes to the configured endpoint.
 
-The unreleased source preview also supports [importing a local Markdown file](docs/markdown-import.md).
+The v0.1.1-alpha source preview also supports [importing a local Markdown file](docs/markdown-import.md).
 
 ## Connect an agent
 
@@ -245,7 +245,7 @@ Without Docker, `REMEMBRANCER_MCP_TRANSPORT=http python mcp/server.py` serves th
 
 ## How it works
 
-The unreleased source preview also supports [a separate data directory for the CLI and stdio server](docs/data-directory.md).
+The v0.1.1-alpha source preview also supports [a separate data directory for the CLI and stdio server](docs/data-directory.md).
 
 ```mermaid
 flowchart TD
