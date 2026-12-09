@@ -185,6 +185,8 @@ def _ranking_cfg(block) -> dict:
     }
 
 
+
+
 def _rank_query(query: str, rcfg: dict) -> str:
     """The text BM25 actually scores, after the gated query-stopword pruning.
 
@@ -2043,9 +2045,57 @@ def remember(
 
     Provenance shape: ``["by:<identity>", "source:<source>"?, "at:<date>"]`` —
     ``source`` omitted when not given.
-    """
-    import hashlib
 
+    Raises ``PipelineBusyError`` while a pipeline run holds the lock; the MCP
+    tool calls :func:`remember_or_queue`, which queues the call instead.
+    """
+    return _remember_holding_lock(
+        fact, supersedes, entities, domain, identity, source, root,
+    )
+
+
+def _remember_today() -> str:
+    try:
+        from remembrancerlib.note import _today as _note_today
+
+        return _note_today()
+    except Exception:
+        import datetime
+
+        return datetime.date.today().isoformat()
+
+
+def _remember_holding_lock(
+    fact: str,
+    supersedes: str | None,
+    entities: list[str] | None,
+    domain: str | None,
+    identity: str | None,
+    source: str | None,
+    root: str,
+    *,
+    check_only: bool = False,
+    at: str | None = None,
+    idem_key: str | None = None,
+) -> str:
+    """The body of :func:`remember`. The caller owns ``pipeline.lock``.
+
+    Not decorated: the pipeline run replays queued intents through this while
+    it holds the lock through its own descriptor, and a second ``flock`` on a
+    new descriptor would report the pipeline busy against itself.
+
+    ``check_only`` runs every gate and writes nothing: it returns ``""`` when a
+    gate refuses and ``"ok"`` when the write would go ahead (or is an identical
+    replay). A busy call checks this before it queues, so a call that would be
+    refused is still refused at once. ``at`` stamps the date the caller made
+    the call rather than the replay's. ``idem_key`` goes into the audit row.
+
+    An exact repeat matches its earlier note only on a replay (``idem_key``
+    set) or a busy call's check, and only while that note is still a pending
+    proposal: that is how a replay after a crash finds the note it already
+    wrote. A direct call keeps the strict byte match it always had, so
+    re-asserting a fact (after a rejection, say) still makes a new proposal.
+    """
     root = os.path.abspath(root)
     cfg = _load_config(root)
     fb = _file_back_cfg(cfg)
@@ -2089,14 +2139,7 @@ def remember(
 
     note_type = "correction" if supersedes else "synthesis"
 
-    try:
-        from remembrancerlib.note import _today as _note_today
-
-        today = _note_today()
-    except Exception:
-        import datetime
-
-        today = datetime.date.today().isoformat()
+    today = at or _remember_today()
     # Labeled provenance: server-verified caller (by:), optional caller-declared
     # origin (source:), and the write date (at:).
     provenance = [f"by:{identity or 'unknown'}"]
@@ -2129,6 +2172,17 @@ def remember(
     if not _writer_authorized(identity, note_acl, root):
         return ""
 
+    # write_note ends the body with a newline the fact may lack. A replay (and
+    # the busy call's check, which predicts it) compares without trailing
+    # whitespace, so an intent replayed after a crash finds the note it wrote
+    # instead of adding "<name>-2". A direct call compares exactly, as before.
+    replaying = check_only or idem_key is not None
+
+    def _same_body(existing: str | None) -> bool:
+        if replaying:
+            return (existing or "").rstrip() == body.rstrip()
+        return existing == body
+
     if target is not None:
         # Do not create competing correction heads.  An exact proposed replay
         # is idempotent; every materially different correction must chain from
@@ -2140,10 +2194,12 @@ def remember(
                 continue
             if (
                 candidate.state == "proposed"
-                and candidate.body == body
+                and _same_body(candidate.body)
                 and list(candidate.acl or []) == note_acl
                 and f"by:{identity or 'unknown'}" in (candidate.provenance or [])
             ):
+                if check_only:
+                    return "ok"
                 govern.route(candidate, route_meta, root)
                 return candidate.path
             return ""
@@ -2154,11 +2210,16 @@ def remember(
         if (
             prior is not None
             and prior.type == note_type
-            and prior.body == body
+            and _same_body(prior.body)
+            # A replay reuses only a pending proposal: a rejected or promoted
+            # note is not the one this intent wrote, so it gets "<name>-2".
+            and (not replaying or effective_state(prior) == "proposed")
             and list(prior.acl or []) == note_acl
             and list(prior.entities or []) == note_entities
             and f"by:{identity or 'unknown'}" in (prior.provenance or [])
         ):
+            if check_only:
+                return "ok"
             govern.route(prior, route_meta, root)
             return prior.path
         base_name = name
@@ -2167,6 +2228,8 @@ def remember(
             name = f"{base_name}-{suffix}"
             suffix += 1
 
+    if check_only:
+        return "ok"
     note = Note(
         name=name,
         description=fact[:120],
@@ -2183,22 +2246,181 @@ def remember(
 
     from datetime import datetime, timezone
 
-    _append_audit(
-        root,
-        {
-            "ts": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
-            "identity": identity,
-            "source": source,
-            "supersedes": supersedes,
-            "fact": fact,
-            "path": path,
-        },
-    )
+    audit_row = {
+        "ts": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "identity": identity,
+        "source": source,
+        "supersedes": supersedes,
+        "fact": fact,
+        "path": path,
+    }
+    if idem_key:
+        audit_row["idem_key"] = idem_key
+    _append_audit(root, audit_row)
     # Queue publication is part of the write contract.  If it fails, propagate
     # the error; ``prepare`` already made approval-required bytes unanswerable,
     # so retry can safely finish the durable queue without a visibility gap.
     govern.route(note, route_meta, root)
     return path
+
+
+#: What a queued reply promises. The run that next takes the lock replays the
+#: intent before its snapshot, so that same run publishes the note.
+REMEMBER_QUEUED_LANDS = "next pipeline run"
+
+#: How long a busy call keeps retrying the lock before it queues. A short
+#: holder (UI curation, the approval applier, another server's remember) lets
+#: go within this, and the call then writes at once. A pipeline run holds the
+#: lock for minutes to hours, and the call queues. Kept short on purpose: the
+#: MCP tool is synchronous, so the wait also holds the serving loop.
+REMEMBER_BUSY_WAIT_SECONDS = 2.0
+_REMEMBER_BUSY_POLL_SECONDS = 0.1
+
+
+def remember_or_queue(
+    fact: str,
+    supersedes: str | None = None,
+    entities: list[str] | None = None,
+    domain: str | None = None,
+    identity: str | None = None,
+    source: str | None = None,
+    root: str = ".",
+) -> dict:
+    """:func:`remember`, or queue the call when the pipeline holds its lock (plan item 7a).
+
+    Returns one of:
+
+    * ``{"path": <abs path>}``: written now, exactly as :func:`remember`.
+    * ``{"path": ""}``: a gate refused it, exactly as :func:`remember`. A busy
+      call runs the same gates (read-only) before it queues, so a write that
+      would be refused is still refused at once.
+    * ``{"path": "", "queued": True, "idem_key": <sha256>, "lands": "next
+      pipeline run", "duplicate": <bool>}``: the pipeline was still busy after
+      ``REMEMBER_BUSY_WAIT_SECONDS`` of retries. The intent is on disk
+      (``remembrancerlib.remember_intents``); the next run replays it as the same
+      identity, before its snapshot, and publishes the note. ``duplicate`` is
+      true when the same call was already queued.
+
+    Latency: only a pipeline run (nightly, or catch-up every 30 minutes) replays
+    intents, at its start. A queued fact lands when the run after the current
+    holder starts, usually within 30 minutes of that holder finishing; a long
+    catch-up run can hold the lock for up to about 3 hours first.
+
+    The correction semantics do not change: a queued edit still lands as a
+    proposed ``type: correction`` note beside its original, and every gate,
+    the ACL check included, runs again at replay.
+    """
+    from remembrancerlib import remember_intents
+    from remembrancerlib.locks import PipelineBusyError
+
+    deadline = time.monotonic() + max(0.0, REMEMBER_BUSY_WAIT_SECONDS)
+    while True:
+        try:
+            path = remember(
+                fact, supersedes=supersedes, entities=entities, domain=domain,
+                identity=identity, source=source, root=root,
+            )
+        except PipelineBusyError:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            time.sleep(min(_REMEMBER_BUSY_POLL_SECONDS, remaining))
+        else:
+            return {"path": path}
+    if not _remember_holding_lock(
+        fact, supersedes, entities, domain, identity, source, root,
+        check_only=True,
+    ):
+        return {"path": ""}
+    key, created = remember_intents.queue_intent(
+        root,
+        {
+            "fact": fact, "supersedes": supersedes, "entities": entities,
+            "domain": domain, "identity": identity, "source": source,
+        },
+        at=_remember_today(),
+    )
+    return {
+        "path": "",
+        "queued": True,
+        "idem_key": key,
+        "lands": REMEMBER_QUEUED_LANDS,
+        "duplicate": not created,
+    }
+
+
+def replay_queued_remembers(root: str = ".") -> dict:
+    """Write every queued remember intent. The caller ALREADY owns ``pipeline.lock``.
+
+    Called by the pipeline run on the live tree, through
+    ``remembrancerlib.event.drain_spool_holding_pipeline_lock``, before its snapshot.
+    Oldest intent first. Each one goes through :func:`remember`'s own body as
+    the identity that made the call, with the date it was made.
+
+    * Written (or already there from an earlier, interrupted replay): the
+      intent is removed. :func:`remember` answers an identical replay with the
+      note it wrote, so a crash between the write and the removal adds nothing.
+    * A gate refused it (the note it corrects was superseded meanwhile, the
+      caller lost access, ``file_back`` was turned off): it moves to the
+      intents' ``quarantine/`` with the reason. It never lands on its own.
+    * It raised: it stays queued for the next run, and the others still run.
+
+    Returns ``{"landed", "quarantined", "failed", "left"}``.
+    """
+    from remembrancerlib import remember_intents
+    from remembrancerlib.locks import pipeline_lock_owned_by_caller
+
+    root = os.path.abspath(root)
+    # The caller holds the flock through its own descriptor. Mark it held for
+    # this thread, so a guarded call inside remember's write path re-enters
+    # instead of reporting the pipeline busy against its own run.
+    with pipeline_lock_owned_by_caller(root):
+        counts = _replay_intents(root, remember_intents)
+    counts["left"] = remember_intents.queued_count(root)
+    return counts
+
+
+def _replay_intents(root: str, remember_intents) -> dict:
+    landed = quarantined = failed = 0
+    for path in list(remember_intents.iter_intent_paths(root)):
+        name = os.path.basename(path)
+        try:
+            intent = remember_intents.read_intent(path)
+        except remember_intents.IntentError as exc:
+            remember_intents.quarantine_intent(root, path, f"unreadable intent: {exc}")
+            quarantined += 1
+            continue
+        except OSError as exc:
+            print(f"[remember] queued intent {name} left in place, unreadable: {exc}",
+                  file=sys.stderr, flush=True)
+            failed += 1
+            continue
+        try:
+            written = _remember_holding_lock(
+                intent["fact"], intent["supersedes"], intent["entities"],
+                intent["domain"], intent["identity"], intent["source"], root,
+                at=intent["at"], idem_key=intent["idem_key"],
+            )
+        except Exception as exc:  # noqa: BLE001 - one intent never blocks the rest
+            print(
+                f"[remember] queued intent {name} kept for the next run: "
+                f"{type(exc).__name__}: {exc}",
+                file=sys.stderr, flush=True,
+            )
+            failed += 1
+            continue
+        if written:
+            remember_intents.remove_intent(root, path)
+            landed += 1
+        else:
+            remember_intents.quarantine_intent(
+                root, path,
+                "remember refused it at replay: file_back is off, the fact is "
+                "under min_chars, the caller may not write this ACL, or the "
+                "note it corrects is gone or no longer current",
+            )
+            quarantined += 1
+    return {"landed": landed, "quarantined": quarantined, "failed": failed}
 
 
 @serialized_pipeline_mutation()

@@ -1668,49 +1668,134 @@ def _filed_current_note(
     return holders[0] if holders else None
 
 
+class LineageIndex:
+    """One immutable view of the notes, for many ownership lookups.
+
+    ``_filed_current_note`` and ``_lineage_bound_notes`` scan every note for
+    every cluster, so a batch preflight over many clusters costs clusters times
+    notes.  This index builds inverted maps once and answers the same
+    questions in the same order, so results and exceptions do not change.
+
+    It describes the exact ``notes`` list and ``current_names`` set it was
+    built from.  ``_lineage_bound_notes`` refuses an index built from other
+    objects, because a stale index would bind against notes that changed.
+    """
+
+    def __init__(self, notes: list[Note], current_names: set[str]):
+        self.notes = notes
+        self.current_names = current_names
+        # provenance item -> positions of current notes that cite it
+        self._citers: dict = {}
+        # source lineage -> positions of eligible notes that declare it
+        self._owners: dict = {}
+        # provenance item -> positions of eligible notes with no declared lineage
+        self._legacy: dict = {}
+        for position, note in enumerate(notes):
+            if note.name not in current_names:
+                continue
+            cited = set(note.provenance or [])
+            for item in cited:
+                self._citers.setdefault(item, []).append(position)
+            if not _is_distill_target(note):
+                continue
+            declared = getattr(note, "source_lineages", None) or []
+            for lineage in set(declared):
+                self._owners.setdefault(lineage, []).append(position)
+            if not declared:
+                for item in cited:
+                    self._legacy.setdefault(item, []).append(position)
+
+    def describes(self, notes, current_names) -> bool:
+        return notes is self.notes and current_names is self.current_names
+
+    def _notes_at(self, table: dict, keys) -> list[Note]:
+        positions: set[int] = set()
+        for key in keys:
+            positions.update(table.get(key, ()))
+        return [self.notes[position] for position in sorted(positions)]
+
+    def filed(self, cluster: Cluster) -> Note | None:
+        """``_filed_current_note`` for the indexed view."""
+        provenance = set(cluster.provenance_ids)
+        if not provenance:
+            return None
+        holders: set[int] | None = None
+        for item in provenance:
+            citing = self._citers.get(item)
+            if not citing:
+                return None
+            holders = set(citing) if holders is None else holders & set(citing)
+            if not holders:
+                return None
+        # Position order first, then a stable sort by name: the scan's order.
+        ordered = sorted(
+            (self.notes[position] for position in sorted(holders)),
+            key=lambda note: note.name,
+        )
+        return ordered[0] if ordered else None
+
+    def explicit_owners(self, source_lineages: set) -> list[Note]:
+        return self._notes_at(self._owners, source_lineages)
+
+    def legacy_citers(self, lineage_ids: set) -> list[Note]:
+        return self._notes_at(self._legacy, lineage_ids)
+
+
 def _lineage_bound_notes(
     cluster: Cluster,
     notes: list[Note],
     *,
     current_names: set[str] | None = None,
+    index: LineageIndex | None = None,
 ) -> list[Note]:
-    """Return only explicit mutable-source owners; legacy citations need review."""
+    """Return only explicit mutable-source owners; legacy citations need review.
+
+    ``index``, when given, must be built from these ``notes`` and
+    ``current_names``; it answers the same question without a full scan.
+    """
     lineage_ids = set(cluster.lineage_provenance_ids)
     source_lineages = set(cluster.source_lineages)
     if not lineage_ids and not source_lineages:
         return []
-    if (
-        _filed_current_note(
-            cluster,
-            notes,
-            current_names=current_names,
-        )
-        is not None
-    ):
-        return []
-    current = (
-        current_names if current_names is not None else _current_distill_names(notes)
+    if index is not None and not index.describes(notes, current_names):
+        raise ValueError("lineage index was built from a different view of the notes")
+    filed = (
+        index.filed(cluster)
+        if index is not None
+        else _filed_current_note(cluster, notes, current_names=current_names)
     )
-    eligible = [
-        note for note in notes if note.name in current and _is_distill_target(note)
-    ]
-    explicit = [
-        note
-        for note in eligible
-        if source_lineages.intersection(getattr(note, "source_lineages", None) or [])
-    ]
+    if filed is not None:
+        return []
+    if index is not None:
+        explicit = index.explicit_owners(source_lineages)
+    else:
+        current = (
+            current_names if current_names is not None else _current_distill_names(notes)
+        )
+        eligible = [
+            note for note in notes if note.name in current and _is_distill_target(note)
+        ]
+        explicit = [
+            note
+            for note in eligible
+            if source_lineages.intersection(getattr(note, "source_lineages", None) or [])
+        ]
     if len(explicit) > 1:
         raise MutableLineageConflict(cluster.key, [note.name for note in explicit])
     if explicit:
         bound = explicit
     else:
-        legacy = [
-            note
-            for note in eligible
-            if note.name in current
-            and not (getattr(note, "source_lineages", None) or [])
-            and lineage_ids.intersection(note.provenance or [])
-        ]
+        legacy = (
+            index.legacy_citers(lineage_ids)
+            if index is not None
+            else [
+                note
+                for note in eligible
+                if note.name in current
+                and not (getattr(note, "source_lineages", None) or [])
+                and lineage_ids.intersection(note.provenance or [])
+            ]
+        )
         # Ambiguity is what needs a human, and ambiguity means MORE THAN ONE
         # current citer.  Refusing a *sole* citer was unsatisfiable rather than
         # strict: a note acquires `source_lineages` only inside `_apply_update`,

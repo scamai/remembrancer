@@ -766,7 +766,16 @@ def _load_verification_audit(root: str) -> VerificationAudit:
     statuses.update(piece.statuses)
     fingerprints.update(piece.content_fingerprints or {})
     audit_ids.update(piece.audit_ids or {})
-    parsed = VerificationAudit(statuses, fingerprints, audit_ids)
+    return audit_with_config(VerificationAudit(statuses, fingerprints, audit_ids), root)
+
+
+def audit_with_config(parsed: VerificationAudit, root: str) -> VerificationAudit:
+    """Attach the config-derived gates to a parsed audit fold.
+
+    The file journal (above) and the opt-in note-store decision log both
+    build the served audit this way,
+    so a gate read from ``config.json`` cannot differ between them.
+    """
     if not parsed.trustworthy:
         return parsed
     customer_deal_policy, customer_deal_bar = _load_customer_deal_policy(root)

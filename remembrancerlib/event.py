@@ -302,7 +302,8 @@ def append_events(events: Iterable[Event], out_dir: str) -> int:
         return _append_events_under_pipeline_lock(prepared, out_dir)
 
 
-def drain_spool_holding_pipeline_lock(root: str, out_dir: str) -> int:
+def drain_spool_holding_pipeline_lock(root: str, out_dir: str, *,
+                                      replay_remembers: bool = True) -> int:
     """Append every event waiting in the spool; the caller ALREADY owns ``pipeline.lock``.
 
     For a caller that holds the lock through its own descriptor (the isolated
@@ -314,12 +315,57 @@ def drain_spool_holding_pipeline_lock(root: str, out_dir: str) -> int:
     goes to the spool's quarantine and the others still land (see
     ``spool.drain_spool``). Raises when the store itself cannot take appends;
     every spool file then stays on disk.
+
+    With ``replay_remembers`` (the default, and the pipeline run's call) it
+    then writes the ``remembrancer_remember`` calls queued while the lock was busy
+    (plan item 7a, ``remember_intents``), even when the event drain raised.
+    ``append_events`` drains with it off: a connector process that happens to
+    win the lock should not write notes with whatever code it loaded.
     """
     from .spool import drain_spool
 
-    return drain_spool(
-        root, lambda batches: _append_batches_under_pipeline_lock(batches, out_dir),
+    try:
+        return drain_spool(
+            root, lambda batches: _append_batches_under_pipeline_lock(batches, out_dir),
+        )
+    finally:
+        if replay_remembers:
+            _replay_queued_remembers_best_effort(root)
+
+
+def _replay_queued_remembers_best_effort(root: str) -> dict[str, int] | None:
+    """Replay queued remember intents; a failure is logged, never raised.
+
+    The replay lives in the retrieval layer (it is ``remember()``'s own body),
+    so it is imported here, lazily, only when an intent is waiting. remembrancerlib
+    stays importable without it. An intent that did not land stays queued.
+    """
+    from .remember_intents import queued_count
+
+    try:
+        if not queued_count(root):
+            return None
+    except Exception:
+        return None
+    try:
+        from retrieve.query import replay_queued_remembers
+
+        outcome = replay_queued_remembers(root)
+    except Exception as exc:
+        print(
+            "[remembrancerlib] queued remember replay failed, intents kept: "
+            f"{type(exc).__name__}: {exc}",
+            file=sys.stderr,
+            flush=True,
+        )
+        return None
+    print(
+        "[remembrancerlib] replayed queued remember intents: "
+        + ", ".join(f"{key}={value}" for key, value in outcome.items()),
+        file=sys.stderr,
+        flush=True,
     )
+    return outcome
 
 
 def _drain_spool_best_effort(root: str, out_dir: str) -> int:
@@ -329,7 +375,7 @@ def _drain_spool_best_effort(root: str, out_dir: str) -> int:
     otherwise look exactly like an empty spool.
     """
     try:
-        return drain_spool_holding_pipeline_lock(root, out_dir)
+        return drain_spool_holding_pipeline_lock(root, out_dir, replay_remembers=False)
     except Exception as exc:
         print(
             f"[remembrancerlib] remember spool drain failed, spool kept: "
