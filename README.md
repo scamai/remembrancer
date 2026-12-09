@@ -113,12 +113,35 @@ test -e config.json || cp config.example.json config.json
 python3 scripts/run.py --ingest-git ~/code/billing ~/code/web --lint
 ```
 
+To mount your checkout read-only with Docker Compose, run `docker compose run --rm -v "$HOME/code/billing:/repos/billing:ro" remembrancer ingest /repos/billing`. Replace `$HOME/code/billing` with the host repository path. The importer reads `/repos/billing` inside the container.
+
+<details>
+<summary>Optional SQL storage for Git ingestion (source preview)</summary>
+
+Git can write raw events to SQLite or PostgreSQL. Distillation and MCP search read the file workspace. Try SQLite in a separate checkout with Git and Python 3.12 or newer.
+
+```sh
+python3 ingest/git_events.py --repo ~/code/billing --event-store sqlite:billing-events.sqlite3
+```
+
+Repeating the command reports `written=0` for unchanged history. For configured repositories, set `repos` and `event_store` in `config.json` and run `python3 ingest/git_events.py --config config.json`. With the Compose mount above, set `event_store` to `"sqlite:state/git.sqlite3"` and add `--no-distill` to the ingest command. The database persists in the state volume.
+
+For PostgreSQL, install the `psql` client and choose an existing database where your role can create tables. This example uses local socket authentication. Keep credentials out of the connection string.
+
+```sh
+python3 ingest/git_events.py --repo ~/code/billing --event-store 'postgres:host=/var/run/postgresql dbname=billing_events'
+```
+
+</details>
+
 - The first run reads each repository's whole history. Later runs add only new commits, so run the same command on a schedule, from cron or a systemd timer, to keep the memory current.
 - A repository you add later is distilled in full, including commits older than the notes already there.
 - To list repositories in `config.json`, use the `repos` and `monorepos` keys ([AGENTS.md](AGENTS.md)), then run `python3 scripts/run.py --ingest-git --lint` with no path.
 - Give each person an identity in `identities`, with the labels they may read. [Who sees what](#who-sees-what) explains the rules.
 
 The pipeline runs on your machine. It reaches the network only when you configure it to. It mirrors repositories specified by URL, by `owner/name` without a local checkout, or through `git_org`. With an LLM key set, distillation sends the commits it processes to the configured endpoint.
+
+The unreleased source preview also supports [importing a local Markdown file](docs/markdown-import.md).
 
 ## Connect an agent
 
@@ -221,6 +244,8 @@ The server is stateless by default, so every request runs with the identity its 
 Without Docker, `REMEMBRANCER_MCP_TRANSPORT=http python mcp/server.py` serves the same way, with the secret in the environment. [SECURITY.md](SECURITY.md) says what v0.1 protects and what it leaves to you.
 
 ## How it works
+
+The unreleased source preview also supports [a separate data directory for the CLI and stdio server](docs/data-directory.md).
 
 ```mermaid
 flowchart TD

@@ -58,6 +58,14 @@ a commit is usually a process or a file path, not HR content.  When on,
 it checks the same text distill reads (`event_text`: subject + changed paths).  The
 event id is the commit sha, so turning it on affects commits ingested afterwards
 only; commits already in Layer 1 keep their label.
+
+Storage is opt-in.  By default events go to the JSONL partitions under
+`--out-dir`.  `--event-store sqlite:/path/events.sqlite3` or
+`--event-store "postgres:host=/socket/dir dbname=remembrancer"` (or config
+`{"event_store": ...}`) routes both the existing-id lookup that decides which
+shas are new and the batch append through `remembrancerlib.event_store`, which keeps
+the same immutable contract: the first observer's record is kept, a replay
+writes zero, and a payload or ACL conflict refuses the whole batch.
 """
 from __future__ import annotations
 
@@ -73,7 +81,7 @@ from datetime import datetime, timezone
 
 # Make `remembrancerlib` / `ingest` importable when run as a script.
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-from remembrancerlib import Event, event_text, iter_events, restrict_sensitive_acl  # noqa: E402
+from remembrancerlib import Event, event_text, restrict_sensitive_acl  # noqa: E402
 from ingest.base import Connector  # noqa: E402
 
 # Unit separator (0x1f) between fields, record separator (0x1e) between commits.
@@ -170,6 +178,10 @@ class GitConnector(Connector):
     cursor_key = "git"
 
     def __init__(self, config, **kw):
+        if kw.get("event_store") is None and config.get("event_store"):
+            from remembrancerlib.event_store import open_event_store
+            kw["event_store"] = open_event_store(
+                config["event_store"], kw.get("events_dir", "events"))
         super().__init__(config, **kw)
         # accept either "repos" or config.json's "monorepos"
         repos = config.get("repos")
@@ -278,10 +290,10 @@ class GitConnector(Connector):
         entries = list(self.repos)
         if self.org:
             entries.extend(self._org_entries())
+        # Through the opt-in event store when one is configured, else the files.
         seen_shas: set[str] = {
-            event.id.split(":", 1)[1]
-            for event in iter_events(self.events_dir)
-            if event.source == "git" and event.id.startswith("git:")
+            event_id.split(":", 1)[1]
+            for event_id in self.existing_event_ids("git:", source="git")
         }
         for r in entries:
             path = r.get("path")
@@ -743,6 +755,9 @@ def main():
     ap.add_argument("--acl", default=None, help="comma-separated acl labels (override governance)")
     ap.add_argument("--out-dir", default="events", help="event store dir (default: events)")
     ap.add_argument("--config", default="config.json", help="config.json for the .run() path")
+    ap.add_argument("--event-store", default=None,
+                    help="opt-in store: files | sqlite:PATH | postgres:CONNINFO "
+                         "(default: JSONL files under --out-dir)")
     args = ap.parse_args()
 
     if args.repo:
@@ -770,6 +785,8 @@ def main():
                   file=sys.stderr)
             return 0
 
+    if args.event_store:
+        config["event_store"] = args.event_store
     conn = GitConnector(config, events_dir=args.out_dir)
     conn.run()
     return 1 if conn.had_errors else 0

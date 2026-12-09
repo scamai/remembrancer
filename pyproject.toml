@@ -13,7 +13,7 @@ requires-python = ">=3.12"
 [tool.setuptools]
 # `mcp/` is left out on purpose: its name collides with the `mcp` SDK the
 # server imports, and an editable install would shadow the SDK.
-packages = ["remembrancerlib", "ingest", "distill", "retrieve", "integrations", "lint"]
+packages = ["remembrancerlib", "remembrancerlib.event_store", "ingest", "distill", "retrieve", "integrations", "lint"]
 
 [tool.pytest.ini_options]
 # Puts the tree's root on sys.path, so tests import remembrancerlib and friends.

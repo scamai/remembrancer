@@ -1,9 +1,11 @@
 """Turn one event cluster (+ candidate existing notes) into a structured
 consolidation decision via the LLM. Provenance-constrained; stdlib + a client."""
 from dataclasses import dataclass, field
+import html
 import re
 
-from remembrancerlib import MAX_DESCRIPTION_CHARS, event_text, slugify
+from remembrancerlib import MAX_DESCRIPTION_CHARS, concise_description, event_text, slugify
+from remembrancerlib.event import OMITTED_MIDDLE_MARKER
 from remembrancerlib.note import VALID_NAME_RE
 
 ACTIONS = ("CREATE", "UPDATE", "LINK", "SUPERSEDE", "IGNORE")
@@ -36,7 +38,9 @@ CONSOLIDATION_TOOL = {
             "target_note": {"type": ["string", "null"],
                             "description": "exact candidate note name to UPDATE/LINK"},
             "name": {"type": ["string", "null"], "description": "slug for a CREATE"},
-            "description": {"type": ["string", "null"], "description": "one sharp line"},
+            "description": {"type": ["string", "null"], "maxLength": MAX_DESCRIPTION_CHARS,
+                            "description": "one sharp line, at most "
+                            f"{MAX_DESCRIPTION_CHARS} characters"},
             "body": {"type": ["string", "null"]},
             "domain": {"type": ["string", "null"], "enum": list(DOMAINS) + [None],
                        "description": "Folder for this note, chosen by what the fact is ABOUT, "
@@ -75,24 +79,113 @@ class ConsolidationDecision:
     rationale: str = ""
 
 
-def grounded_evidence_quotes(quotes, source_text: str) -> list[str]:
-    """Keep substantive evidence exact in the canonical event rendering.
+def _canonical(text) -> str:
+    """HTML entities decoded, every whitespace run one space.
+
+    Gmail bodies are stored HTML-escaped (``&#39;``, ``&amp;``) and the model
+    quotes them decoded, so both the quote and the source are unescaped before
+    the exact-substring test.  Only entities and whitespace are normalised:
+    words and punctuation must still match exactly.
+
+    A prompt line was already decoded once when it was rendered
+    (:func:`_prompt_field`), so the event side is decoded twice in all: a
+    stored ``&amp;lt;`` is shown to the model as ``&lt;``, canonicalised to
+    ``<``, and the quotes ``&lt;`` and ``<`` both ground.  That is one entity
+    level looser than "exactly as shown"; an entity still decodes to one fixed
+    character, so it is never looser in words or punctuation.
+    """
+    return re.sub(r"\s+", " ", html.unescape(str(text))).strip()
+
+
+#: Stands in for ``event_text``'s omission marker on the source side of the
+#: grounding test.  Not whitespace, so a quote can neither be the marker nor
+#: span the clipped middle as if the head and tail were adjacent.
+_OMISSION_BARRIER = "\x00"
+
+
+def _substantive(canonical_quote: str) -> bool:
+    """Long enough to be evidence: 12+ characters and two words or a path-like token.
 
     Paths and version identifiers can be strong single-token evidence (for
-    example ``src/parser.py``); natural-language evidence needs at least
-    two words. ``event_text`` inserts newlines between payload fields while the
-    model prompt renders one compact event line, so whitespace runs are treated
-    as the same boundary on both sides; words and punctuation still must match
-    exactly. At least one returned quote remains mandatory at the caller.
+    example ``src/parser.py``); natural-language evidence needs at least two
+    words.  A quote holding the omission barrier is never evidence.
     """
-    canonical_source = re.sub(r"\s+", " ", source_text).strip()
+    structured_token = bool(re.search(r"[/@._-]", canonical_quote))
+    return (len(canonical_quote) >= 12
+            and _OMISSION_BARRIER not in canonical_quote
+            and (len(canonical_quote.split()) >= 2 or structured_token))
+
+
+def grounded_evidence_quotes(quotes, source_text: str) -> list[str]:
+    """Keep substantive quotes that are exact in a plain ``source_text``.
+
+    The text-only form of the test: no prompt-line structure, so no header
+    boundary.  Event evidence goes through :func:`grounded_event_quotes`.
+    Whitespace runs and HTML entities are canonicalised on both sides
+    (:func:`_canonical`); words and punctuation still must match exactly.
+    """
+    canonical_source = _canonical(source_text).replace(
+        OMITTED_MIDDLE_MARKER, _OMISSION_BARRIER)
     valid: list[str] = []
     for raw in quotes or []:
         quote = str(raw).strip()
-        canonical_quote = re.sub(r"\s+", " ", quote).strip()
-        structured_token = bool(re.search(r"[/@._-]", quote))
-        if (len(canonical_quote) >= 12 and canonical_quote in canonical_source
-                and (len(canonical_quote.split()) >= 2 or structured_token)):
+        canonical_quote = _canonical(quote)
+        if _substantive(canonical_quote) and canonical_quote in canonical_source:
+            valid.append(quote)
+    return valid
+
+
+def _grounding_line(ev) -> tuple[str, int]:
+    """``ev``'s prompt line in canonical form, and the offset its payload starts at.
+
+    Built as canonical header, one space, canonical text, so the offset is
+    exact by construction (the header ends in ``": "``, which no entity or
+    marker spans).
+    """
+    header, text = event_prompt_parts(ev)
+    canonical_header = _canonical(header).replace(
+        OMITTED_MIDDLE_MARKER, _OMISSION_BARRIER)
+    canonical_text = _canonical(text).replace(OMITTED_MIDDLE_MARKER, _OMISSION_BARRIER)
+    return f"{canonical_header} {canonical_text}", len(canonical_header)
+
+
+def _grounds_in_payload(canonical_quote: str, line: str, payload_start: int) -> bool:
+    """Whether some occurrence of the quote in ``line`` carries payload evidence.
+
+    The part of the occurrence that lies past the header must itself be
+    substantive (:func:`_substantive`).  A quote may start in the header (the
+    gcal shape ``author=bot@x: Weekly detector sync``), but a header-only
+    quote (``source=git occurred_at=...``), or one that reaches only a word
+    into the text, is metadata the prompt printed, not evidence about the
+    event.  Each line is one event's, so a quote cannot span two events.
+    """
+    start = line.find(canonical_quote)
+    while start != -1:
+        end = start + len(canonical_quote)
+        if _substantive(line[max(start, payload_start):end].strip()):
+            return True
+        start = line.find(canonical_quote, start + 1)
+    return False
+
+
+def grounded_event_quotes(quotes, events) -> list[str]:
+    """Keep substantive quotes that are exact in ``events``' prompt lines.
+
+    The evidence test behind :func:`parse_consolidation`, the apply gate in
+    ``engine._apply_decision`` and the trace's mirrors.  Each quote is tested
+    against one event's prompt line (:func:`event_prompt_parts`), exactly as
+    the model saw it, and its payload part must be substantive: the header
+    the prompt prints is never evidence on its own.  At least one returned
+    quote remains mandatory at the caller.
+    """
+    lines = [_grounding_line(ev) for ev in events]
+    valid: list[str] = []
+    for raw in quotes or []:
+        quote = str(raw).strip()
+        canonical_quote = _canonical(quote)
+        if _substantive(canonical_quote) and any(
+                _grounds_in_payload(canonical_quote, line, payload_start)
+                for line, payload_start in lines):
             valid.append(quote)
     return valid
 
@@ -119,11 +212,131 @@ def _one_line(value) -> str:
     Applied to every field ``build_prompt`` renders after the fence (event ids
     and fields, the cluster's domain and entities, candidate names and
     descriptions), so each event and candidate keeps its own prompt line and
-    none of them can open a section after the fence.  Same canonicalization as
-    :func:`grounded_evidence_quotes`, so quotes copied from the prompt still
-    ground against the raw event text.
+    none of them can open a section after the fence.  Grounding checks quotes
+    against these same lines (:func:`grounded_event_quotes`), with whitespace
+    runs canonicalised on both sides.
     """
     return re.sub(r"\s+", " ", "" if value is None else str(value)).strip()
+
+
+#: How much of one event's text its prompt line carries (head and tail kept,
+#: ``event_text`` marks the clipped middle).
+PROMPT_EVENT_MAX_CHARS = 4000
+
+
+def _prompt_field(value) -> str:
+    """One prompt field: HTML entities decoded, then collapsed to one line.
+
+    Unescaping comes first so an encoded line break (``&#10;``) is collapsed
+    like a literal one and cannot open a new prompt line.
+    """
+    return _one_line(html.unescape("" if value is None else str(value)))
+
+
+def event_prompt_parts(ev) -> tuple[str, str]:
+    """``(header, text)`` of the one line the model is shown for ``ev``.
+
+    The header is ``- [id] source=.. occurred_at=.. author=..: `` and the text
+    is the event's clipped payload.  The single rendering of an event:
+    :func:`build_prompt` prints ``header + text`` and
+    :func:`grounded_event_quotes` tests quotes against the same pair, so a
+    quote is checked against exactly what the model saw, never against a
+    second rendering, and the header stays apart from the evidence.
+    """
+    text = _prompt_field(event_text(ev, max_chars=PROMPT_EVENT_MAX_CHARS))
+    header = (
+        f"- [{_one_line(ev.id)}] source={_prompt_field(getattr(ev, 'source', ''))} "
+        f"occurred_at={_prompt_field(getattr(ev, 'occurred_at', ''))} "
+        f"author={_prompt_field(getattr(ev, 'author', ''))}: "
+    )
+    return header, text
+
+
+def event_prompt_line(ev) -> str:
+    """The one line the model is shown for ``ev`` (:func:`event_prompt_parts`)."""
+    header, text = event_prompt_parts(ev)
+    return header + text
+
+
+# ─── Cited-id normalisation ───
+
+#: Sources whose ids are ``<source>:<hex>``: a cited id that lost the prefix,
+#: or a hex prefix of the tail, can be restored when exactly one cluster event
+#: matches.  Other sources' ids must be cited exactly.
+PREFIX_RESTORABLE_SOURCES = ("git", "gmail")
+#: The shortest hex prefix accepted for a cited id (git's own short-SHA
+#: convention is 7; 12 keeps an accidental match out of reach).
+MIN_CITED_HEX_PREFIX = 12
+_HEX_RE = re.compile(r"[0-9a-f]+")
+
+
+def resolve_cited_id(raw, cluster_ids) -> str | None:
+    """The one cluster event id a model-cited id names, or None.
+
+    Accepts the exact id, the id in ``[]`` as the prompt shows it, a ``git:``
+    or ``gmail:`` id cited without its prefix, and a unique hex prefix of at
+    least :data:`MIN_CITED_HEX_PREFIX` characters.  Every relaxation needs a
+    unique match; a garbled id, a foreign id, an id with an extra character
+    or a prefix naming a different source resolves to None.
+    """
+    exact = str(raw).strip()
+    if exact in cluster_ids:
+        return exact
+    cited = exact.strip("[]").strip()
+    if cited in cluster_ids:
+        return cited
+    source, sep, tail = cited.partition(":")
+    if not sep:
+        source, tail = None, cited
+    if not tail:
+        return None
+    restorable = []
+    for event_id in cluster_ids:
+        event_source, _, event_tail = str(event_id).partition(":")
+        if (event_source in PREFIX_RESTORABLE_SOURCES
+                and (source is None or event_source == source)):
+            restorable.append((event_id, event_tail))
+    matches = [event_id for event_id, event_tail in restorable if event_tail == tail]
+    if (not matches and len(tail) >= MIN_CITED_HEX_PREFIX
+            and _HEX_RE.fullmatch(tail)):
+        matches = [event_id for event_id, event_tail in restorable
+                   if event_tail.startswith(tail)]
+    return matches[0] if len(matches) == 1 else None
+
+
+def normalize_cited_ids(raw_ids, cluster_ids) -> list[str] | None:
+    """Every cited id resolved to its cluster event id (order kept, deduped).
+
+    None when any one id does not resolve: a garbled or foreign id is a model
+    miss, and the envelope is rejected as before.
+    """
+    resolved = []
+    for raw in raw_ids or []:
+        event_id = resolve_cited_id(raw, cluster_ids)
+        if event_id is None:
+            return None
+        resolved.append(event_id)
+    return list(dict.fromkeys(resolved))
+
+
+def ground_evidence(raw_ids, raw_quotes, events):
+    """``(event_ids, quotes)`` a factual action may keep, or None.
+
+    The one evidence check behind :func:`parse_consolidation` and the trace's
+    ``parse_rejection``: ids are normalised against the cluster, then quotes
+    are kept only if exact in the cited events' prompt lines.  None when no id
+    is cited, any id does not resolve, or no quote grounds.
+    """
+    ids = normalize_cited_ids(raw_ids, {ev.id for ev in events})
+    if not ids:
+        return None
+    cited = set(ids)
+    quotes = grounded_event_quotes(
+        [quote.strip() for quote in raw_quotes or [] if quote.strip()],
+        [ev for ev in events if ev.id in cited])
+    if not quotes:
+        return None
+    return ids, quotes
 
 
 def build_prompt(cluster, candidates) -> str:
@@ -152,13 +365,7 @@ def build_prompt(cluster, candidates) -> str:
              "offer that arrived via an eSign vendor is `internal`, a Sentry alert is `ops`, "
              "an external customer thread is `customers`.", "",
              EVENT_DATA_FENCE, "", "EVENTS:"]
-    for ev in cluster.events:
-        text = _one_line(event_text(ev, max_chars=4000))
-        lines.append(
-            f"- [{_one_line(ev.id)}] source={_one_line(getattr(ev, 'source', ''))} "
-            f"occurred_at={_one_line(getattr(ev, 'occurred_at', ''))} "
-            f"author={_one_line(getattr(ev, 'author', ''))}: {text}"
-        )
+    lines.extend(event_prompt_line(ev) for ev in cluster.events)
     lines += ["", f"domain={_one_line(cluster.domain)} "
               f"entities={_one_line(cluster.entities)}",
               "", "CANDIDATE EXISTING NOTES:"]
@@ -204,10 +411,15 @@ def parse_consolidation(out, cluster, candidates):
     description = out.get("description")
     if description is not None and (
         not description.strip()
-        or len(description) > MAX_DESCRIPTION_CHARS
         or any(char in description for char in ("\r", "\n", "\u0085", "\u2028", "\u2029"))
     ):
         return None
+    if description is not None and len(description) > MAX_DESCRIPTION_CHARS:
+        # The schema states the limit (``maxLength``); an answer over it is
+        # clipped at a word boundary rather than discarded with its evidence
+        # (plan 9A).  The trace row keeps the violation countable:
+        # ``envelope.description_clipped_from`` (decision_trace.sanitize_envelope).
+        description = concise_description(description)
     name = (out.get("name") or "").strip()
     if name and (VALID_NAME_RE.fullmatch(name) is None or slugify(name) != name):
         return None
@@ -255,14 +467,10 @@ def parse_consolidation(out, cluster, candidates):
     evidence_ids = list(dict.fromkeys(raw_ids))
     evidence_quotes = [quote.strip() for quote in raw_quotes if quote.strip()]
     if action != "IGNORE":
-        event_text_by_id = {ev.id: event_text(ev) for ev in cluster.events}
-        cluster_ids = set(event_text_by_id)
-        cited_text = "\n".join(event_text_by_id[event_id] for event_id in evidence_ids
-                                if event_id in event_text_by_id)
-        evidence_quotes = grounded_evidence_quotes(evidence_quotes, cited_text)
-        if (not evidence_ids or not evidence_quotes
-                or any(event_id not in cluster_ids for event_id in evidence_ids)):
+        grounded = ground_evidence(raw_ids, raw_quotes, cluster.events)
+        if grounded is None:
             return None
+        evidence_ids, evidence_quotes = grounded
     return ConsolidationDecision(
         action=action, target_note=out.get("target_note"), name=name or None,
         description=description, body=out.get("body"), domain=domain,

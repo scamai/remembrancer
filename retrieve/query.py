@@ -2337,6 +2337,9 @@ def main() -> None:
     )
     ap.add_argument("--q", required=True, help="query string")
     ap.add_argument(
+        "--root", default=ROOT, help="workspace containing config.json, context and events",
+    )
+    ap.add_argument(
         "--k", type=int, default=None, help="candidate pool size (default: config)"
     )
     ap.add_argument(
@@ -2363,10 +2366,13 @@ def main() -> None:
     )
     args = ap.parse_args()
 
-    cfg = _load_config(ROOT)
+    root = os.path.realpath(args.root)
+    if not os.path.isdir(root):
+        ap.error("--root must name an existing directory")
+    cfg = _load_config(root)
     rcfg = _retrieval_cfg(cfg)
     deliver_max = rcfg["deliver_max_notes"]
-    grants = grants_for(args.identity, ROOT)
+    grants = grants_for(args.identity, root)
 
     entries = search(
         args.q,
@@ -2375,7 +2381,7 @@ def main() -> None:
         entity=args.entity,
         current_only=args.current,
         include_history=args.history,
-        root=ROOT,
+        root=root,
     )
 
     scope = f" entity={args.entity}" if args.entity else ""
@@ -2397,7 +2403,7 @@ def main() -> None:
     # --insist: explicit user-driven escalation to L1 raw events. Wiki-first by default;
     # this only runs when the caller asserts the wiki answer is missing/insufficient.
     if getattr(args, "insist", False):
-        dig = dig_events(args.q, grants, cfg, events_dir=os.path.join(ROOT, "events"))
+        dig = dig_events(args.q, grants, cfg, events_dir=os.path.join(root, "events"))
         print(
             "\n⤷ INSIST — L1 raw-event dig (grounded candidates, UNVERIFIED — confirm "
             "with the user before trusting):"

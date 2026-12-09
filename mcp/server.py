@@ -45,7 +45,12 @@ from contextlib import contextmanager
 from datetime import datetime, timezone
 from typing import Any, Iterator, Optional
 
-ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+CODE_ROOT = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
+# The operator selects the workspace at process startup. Code imports always
+# come from the server's own tree.
+ROOT = os.path.realpath(os.environ.get("REMEMBRANCER_DATA_ROOT") or CODE_ROOT)
+if not os.path.isdir(ROOT):
+    raise RuntimeError("REMEMBRANCER_DATA_ROOT must name an existing directory")
 
 # --- per-request identity (HTTP transport) -----------------------------------
 # When the server runs over streamable-HTTP behind `tailscale serve`, Tailscale
@@ -95,19 +100,19 @@ _SESSION_ID_RE = re.compile(r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-"
 # of how the server was launched (`python3 /abs/mcp/server.py` puts the mcp/ dir
 # on sys.path, not the repo root). Appended (not inserted at 0) so the installed
 # `mcp` SDK still wins over our local mcp/ package for `from mcp.server...`.
-if ROOT not in sys.path:
-    sys.path.append(ROOT)
+if CODE_ROOT not in sys.path:
+    sys.path.append(CODE_ROOT)
 
 # Must come after the sys.path fix above — retrieve/ is a sibling package under
-# ROOT, not under mcp/, so importing it earlier throws ModuleNotFoundError every
+# CODE_ROOT, not under mcp/, so importing it earlier throws ModuleNotFoundError every
 # time the server is launched by file path (systemd's ExecStart does exactly that).
 service_status = importlib.import_module("retrieve.service_status")
 # Cached at load for the same reason: the read tools reach it on every call.
 _telemetry = importlib.import_module("retrieve.telemetry")
 
 # Eagerly cache the `integrations` package (the Slack-send tools) in sys.modules
-# NOW, while ROOT is on sys.path. The streamable-HTTP request context that later
-# runs a tool call does NOT have ROOT on sys.path (only remembrancerlib/retrieve survive
+# NOW, while CODE_ROOT is on sys.path. The streamable-HTTP request context that later
+# runs a tool call may lack CODE_ROOT on sys.path (only remembrancerlib/retrieve survive
 # there because they're imported at load time, above/below, and cached) — so the
 # lazy `from integrations import ...` inside remembrancer_slack_prepare/_send would fail
 # with ModuleNotFoundError unless the package is already in sys.modules. Guarded so
@@ -119,7 +124,7 @@ except Exception:
 
 # Same trap, but on EVERY request: TailscaleIdentityMiddleware reaches
 # `from people_registry import shared_identities` (_is_shared_identity,
-# _session_refined_identity) after _import_sdk has dropped ROOT from sys.path.
+# _session_refined_identity) after _import_sdk has dropped CODE_ROOT from sys.path.
 # Unguarded on purpose — identity resolution depends on it, so a broken module
 # should fail startup loudly rather than 500 each call.
 import people_registry  # noqa: E402,F401
@@ -128,10 +133,10 @@ import people_registry  # noqa: E402,F401
 # and file_answer do a lazy `import govern` per call, and remembrancerlib.note reaches
 # it from write_note. Over HTTP every call would answer
 # "No module named 'govern'" if nothing had cached the
-# module while ROOT was still on sys.path. Unguarded for the same reason as
+# module while CODE_ROOT was still on sys.path. Unguarded for the same reason as
 # people_registry: a broken govern should fail startup, not every remember.
 import govern  # noqa: E402,F401
-# todo_* tools run on the request path AFTER _import_sdk drops ROOT from
+# todo_* tools run on the request path AFTER _import_sdk drops CODE_ROOT from
 # sys.path; cache todo + its siblings now (the same failure class as above).
 # Guarded: the MCP server is shared infrastructure; a broken todo package must
 # disable the todo_* tools only, never stop the server from starting.
@@ -139,7 +144,7 @@ _TODO_IMPORT_ERROR: Optional[str] = None
 todo = _todo_launch = None
 
 # Owner device tokens: an optional token sign-in, loaded by file path (our
-# package is also named `mcp`) while ROOT is still on sys.path. If none loads, every
+# package is also named `mcp`) while CODE_ROOT is still on sys.path. If none loads, every
 # request carrying an Authorization header gets 401 (fail closed); others are unaffected.
 _owner_auth = None
 
@@ -2148,10 +2153,8 @@ def _import_sdk(*module_names: str):
     try:
         return _do_import()
     except ModuleNotFoundError:
-        shadow = os.path.dirname(os.path.abspath(__file__))      # .../mcp
-        repo = os.path.dirname(shadow)                            # repo root
         sys.path[:] = [p for p in sys.path
-                       if os.path.abspath(p or os.getcwd()) not in (repo,)]
+                       if os.path.realpath(p or os.getcwd()) != CODE_ROOT]
         for mod in [m for m in list(sys.modules) if m == "mcp" or m.startswith("mcp.")]:
             del sys.modules[mod]
         return _do_import()
@@ -2855,8 +2858,55 @@ def _run_http() -> None:
     # After 5 s uvicorn cancels the open streams and queued async work and exits.
     # Tools are sync and run on the event loop, so one already running at SIGTERM
     # finishes first; past TimeoutStopSec (15 s) systemd kills it.
-    uvicorn.run(app, host=cfg["host"], port=cfg["port"], log_level="info",
-                timeout_graceful_shutdown=5)
+    config = uvicorn.Config(app, host=cfg["host"], port=cfg["port"], log_level="info",
+                            timeout_graceful_shutdown=5)
+    http_server = uvicorn.Server(config)
+    # Socket activation (a systemd .socket unit for this service): systemd owns the
+    # listening socket, so it keeps accepting into its backlog while this
+    # process restarts, and nginx waits instead of answering 502. Without it,
+    # uvicorn binds host:port itself, as before.
+    inherited = _systemd_listen_socket(cfg["port"])
+    http_server.run(sockets=[inherited] if inherited is not None else None)
+    if not http_server.started:
+        sys.exit(3)   # uvicorn.run's STARTUP_FAILURE
+
+
+def _systemd_listen_socket(port: int):
+    """The listening socket systemd passed this process, or None.
+
+    sd_listen_fds(3): a socket unit hands its sockets over from fd 3, with
+    LISTEN_PID naming the process they are for and LISTEN_FDS their count. A
+    LISTEN_PID that is not ours was inherited from a parent and is ignored, so
+    a launch without the socket unit binds host:port as before. The variables
+    are removed either way, so a child process cannot take the socket.
+
+    The inherited socket must be one TCP stream socket on a loopback address
+    and on the configured port: the server's loopback-only guarantee holds
+    whichever side binds it, and a socket unit and launcher that disagree on
+    the port stop startup rather than serve where nginx does not proxy."""
+    import ipaddress
+    import socket as _socket
+
+    ours = os.environ.get("LISTEN_PID") == str(os.getpid())
+    count_text = os.environ.get("LISTEN_FDS", "")
+    for name in ("LISTEN_PID", "LISTEN_FDS", "LISTEN_FDNAMES"):
+        os.environ.pop(name, None)
+    if not ours:
+        return None
+    if count_text != "1":
+        raise RuntimeError(
+            f"socket activation passed LISTEN_FDS={count_text!r}; "
+            "the socket unit must listen on exactly one address")
+    sock = _socket.socket(fileno=3)
+    if sock.type != _socket.SOCK_STREAM or sock.family not in (_socket.AF_INET, _socket.AF_INET6):
+        raise RuntimeError(f"socket activation passed a {sock.family!r}/{sock.type!r} socket, not TCP")
+    host, bound_port = sock.getsockname()[:2]
+    if not ipaddress.ip_address(host).is_loopback:
+        raise RuntimeError(f"socket activation passed a socket on {host}; the HTTP transport is loopback-only")
+    if bound_port != port:
+        raise RuntimeError(
+            f"socket activation passed port {bound_port}, but REMEMBRANCER_MCP_PORT is {port}")
+    return sock
 
 
 def main() -> None:

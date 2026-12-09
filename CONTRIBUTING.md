@@ -7,6 +7,7 @@ Thank you for helping. This page says how to propose a change and what a change 
 - **Bugs and small fixes:** open a pull request.
 - **Larger changes**, such as a new connector, a new MCP tool or a storage change: open an issue first, so we agree on the shape before you write it.
 - **Security problems:** do not open an issue. Follow [SECURITY.md](SECURITY.md).
+- **Conduct:** everyone who takes part follows the [Code of Conduct](CODE_OF_CONDUCT.md).
 
 ## Set up
 

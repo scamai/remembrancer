@@ -22,6 +22,7 @@ import json
 import os
 import re
 from datetime import datetime, timezone
+from itertools import combinations
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
@@ -843,38 +844,44 @@ def _same_entity_antonym(a: Note, b: Note) -> bool:
                 return True
     return False
 
-def find_contradictions(notes: list[Note]) -> list[tuple[str, str]]:
+def find_contradictions(
+    notes: list[Note], *, involving: str | None = None,
+) -> list[tuple[str, str]]:
     """Return explicit and heuristic contradiction pairs.
 
     Each pair is normalised so the lexicographically smaller name comes first,
     and duplicates are eliminated.  In addition to a typed ``contradicts``
     edge, two live notes are candidates when they share an entity and their
-    descriptions contain opposite, subject-aligned antonyms.
+    descriptions contain opposite, subject-aligned antonyms. When involving is
+    supplied, evaluate only pairs incident to that current note.
     """
     current = current_note_names(notes)
+    if involving is not None and involving not in current:
+        return []
     notes = [note for note in notes if note.name in current]
     seen: set[tuple[str, str]] = set()
     for note in notes:
         for rel, target in note.typed_links:
             if rel == "contradicts" and target in current and target != note.name:
-                seen.add(tuple(sorted((note.name, target))))
+                if involving is None or involving in (note.name, target):
+                    seen.add(tuple(sorted((note.name, target))))
 
-    # Generate heuristic candidates through the entity index rather than an
-    # O(N^2) corpus scan.  A pair sharing multiple entities is checked once.
-    by_entity: dict[str, list[Note]] = {}
+    # A pair sharing multiple entities is checked once.
+    by_entity: dict[str, set[str]] = {}
     for note in notes:
         if note.type == "contradiction":
             continue
         for entity in {str(item).strip().lower() for item in note.entities if str(item).strip()}:
-            by_entity.setdefault(entity, []).append(note)
+            by_entity.setdefault(entity, set()).add(note.name)
     heuristic_candidates: set[tuple[str, str]] = set()
     note_by_name = {note.name: note for note in notes}
-    for entity_notes in by_entity.values():
-        ordered = sorted(entity_notes, key=lambda note: note.name)
-        for index, left in enumerate(ordered):
-            for right in ordered[index + 1:]:
-                if left.name != right.name:
-                    heuristic_candidates.add((left.name, right.name))
+    for names in by_entity.values():
+        if involving is None:
+            heuristic_candidates.update(combinations(sorted(names), 2))
+        elif involving in names:
+            for other in names:
+                if other != involving:
+                    heuristic_candidates.add(tuple(sorted((involving, other))))
     for left_name, right_name in sorted(heuristic_candidates):
         if _same_entity_antonym(note_by_name[left_name], note_by_name[right_name]):
             seen.add((left_name, right_name))

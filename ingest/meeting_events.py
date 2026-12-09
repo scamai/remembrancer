@@ -133,7 +133,8 @@ def sensitive_acl(payload: dict[str, Any], acl: list[str]) -> list[str]:
     """Fail closed for sensitive meeting text.
 
     The same check the gcal, gdrive, git, gmail, slack and upload connectors
-    run.  The crm, okf and artifact connectors still skip it.  The scanned text is ``event_text`` of the payload (the view distill and
+    run, as do the crm and okf connectors; the artifact connector still skips
+    it.  The scanned text is ``event_text`` of the payload (the view distill and
     retrieval read, as in the Slack and git connectors) plus the stored
     transcript excerpt, which ``event_text`` does not read but the committed
     event still carries.  A match (salary, visa, termination, ...) relabels
