@@ -49,7 +49,6 @@ _NOTE_NAME_RE = re.compile(rb'"note"\s*:\s*"([a-z0-9][a-z0-9-]*)"')
 _CONTRADICTED_RE = re.compile(rb'"verdict"\s*:\s*"contradicted"')
 _STATUS_FLAGGED_RE = re.compile(rb'"status"\s*:\s*"flagged"')
 
-_SEGMENT_MANIFEST = "verification.segments.json"
 _CURRENT_LEDGER = "verification.jsonl"
 
 _CACHE: dict[str, tuple[tuple, dict[str, list[dict]]]] = {}
@@ -65,26 +64,9 @@ def ledger_paths(root: str) -> list[str]:
     Same ordering contract the gate loader uses: a later row for a note
     supersedes an earlier one, so the current file must be scanned last.
     """
-    state = os.path.join(os.path.abspath(root), "state")
-    paths: list[str] = []
-    manifest = os.path.join(state, _SEGMENT_MANIFEST)
-    try:
-        with open(manifest, encoding="utf-8") as handle:
-            rows = (json.load(handle) or {}).get("segments") or []
-    except (OSError, json.JSONDecodeError, AttributeError, TypeError):
-        rows = []
-    if isinstance(rows, list):
-        for row in rows:
-            name = row.get("name") if isinstance(row, dict) else None
-            if not isinstance(name, str) or "/" in name or name.startswith("."):
-                continue
-            candidate = os.path.join(state, name)
-            if os.path.exists(candidate):
-                paths.append(candidate)
-    current = os.path.join(state, _CURRENT_LEDGER)
-    if os.path.exists(current):
-        paths.append(current)
-    return paths
+    from remembrancerlib.verification_audit import verification_ledger_paths
+
+    return verification_ledger_paths(root)
 
 
 def _signature(paths: list[str]) -> tuple:
@@ -181,24 +163,12 @@ def _scan(paths: list[str]) -> dict[str, list[dict]]:
     return latest
 
 
-def _scan_cached(root: str, paths: list[str],
-                 signature: tuple) -> tuple[dict[str, list[dict]], bool]:
-    """``_scan`` reusing the fold of the sealed prefix.
-
-    Returns the index and whether every file was read; an incomplete index is
-    served but never cached.
-    """
-    now_ns = time.time_ns()
-    sealed = [(path, entry) for path, entry in zip(paths, signature)
-              if os.path.basename(path) != _CURRENT_LEDGER]
-    current = [(path, entry) for path, entry in zip(paths, signature)
-               if os.path.basename(path) == _CURRENT_LEDGER]
-    sealed_signature = tuple(entry for _path, entry in sealed)
-    with _CACHE_LOCK:
-        cached = _SEALED_FOLDS.get(root)
-    if cached is not None and cached[0] == sealed_signature:
-        prefix, base = cached[0], dict(cached[1])
-    elif (cached is not None and len(cached[0]) < len(sealed_signature)
+def _fold_sealed(root: str, sealed: list, sealed_signature: tuple, cached,
+                 now_ns: int) -> tuple[dict[str, list[dict]], bool]:
+    """The fold of the sealed segments, reusing a cached prefix, and whether
+    every segment was read. Cached in-process only when complete and settled;
+    an unreadable segment contributes nothing, as before."""
+    if (cached is not None and len(cached[0]) < len(sealed_signature)
             and sealed_signature[:len(cached[0])] == cached[0]):
         prefix, base = cached[0], dict(cached[1])
     else:
@@ -215,6 +185,85 @@ def _scan_cached(root: str, paths: list[str],
     if complete and settled and sealed_signature != prefix:
         with _CACHE_LOCK:
             _SEALED_FOLDS[root] = (sealed_signature, dict(base))
+    return base, complete
+
+
+_SEALED_DISK_RECORD = "contested-sealed-fold"
+
+
+def _valid_disk_fold(value) -> dict[str, list[dict]] | None:
+    if not isinstance(value, dict):
+        return None
+    for name, verdicts in value.items():
+        if not isinstance(name, str) or not isinstance(verdicts, list) or not verdicts:
+            return None
+        for verdict in verdicts:
+            if (not isinstance(verdict, dict)
+                    or not isinstance(verdict.get("claim"), str)
+                    or not isinstance(verdict.get("evidence_quote"), str)
+                    or not isinstance(verdict.get("event_ids"), list)
+                    or not all(isinstance(item, str) for item in verdict["event_ids"])):
+                return None
+    return value
+
+
+def _sealed_fold_shared(cache_dir: str | None, root: str, sealed: list,
+                        sealed_signature: tuple, cached,
+                        now_ns: int) -> tuple[dict[str, list[dict]], bool]:
+    """``_fold_sealed`` shared across a stage's processes through ``cache_dir``.
+
+    The record's keys are the sealed files' (path, size, mtime_ns, ino,
+    ctime_ns): the same signature the in-process cache trusts. Only a complete,
+    settled fold -- one the in-process cache accepted -- is recorded.
+    """
+    if not cache_dir:
+        return _fold_sealed(root, sealed, sealed_signature, cached, now_ns)
+    from retrieve import sealed_cache
+
+    disk_keys = [list(entry) for entry in sealed_signature]
+    with sealed_cache.locked_directory(cache_dir, _SEALED_DISK_RECORD) as directory:
+        if directory is None:
+            return _fold_sealed(root, sealed, sealed_signature, cached, now_ns)
+        hit = _valid_disk_fold(
+            sealed_cache.read_record(directory, _SEALED_DISK_RECORD, disk_keys))
+        if hit is not None:
+            with _CACHE_LOCK:
+                _SEALED_FOLDS[root] = (sealed_signature, dict(hit))
+            return dict(hit), True
+        base, complete = _fold_sealed(root, sealed, sealed_signature, cached, now_ns)
+        with _CACHE_LOCK:
+            accepted = _SEALED_FOLDS.get(root)
+        if complete and accepted is not None and accepted[0] == sealed_signature:
+            sealed_cache.write_record(
+                directory, _SEALED_DISK_RECORD, disk_keys, accepted[1])
+        return base, complete
+
+
+def _scan_cached(root: str, paths: list[str],
+                 signature: tuple) -> tuple[dict[str, list[dict]], bool]:
+    """``_scan`` reusing the fold of the sealed prefix.
+
+    Returns the index and whether every file was read; an incomplete index is
+    served but never cached.
+    """
+    now_ns = time.time_ns()
+    sealed = [(path, entry) for path, entry in zip(paths, signature)
+              if os.path.basename(path) != _CURRENT_LEDGER]
+    current = [(path, entry) for path, entry in zip(paths, signature)
+               if os.path.basename(path) == _CURRENT_LEDGER]
+    sealed_signature = tuple(entry for _path, entry in sealed)
+    with _CACHE_LOCK:
+        cached = _SEALED_FOLDS.get(root)
+    if cached is not None and cached[0] == sealed_signature:
+        base, complete = dict(cached[1]), True
+    else:
+        from remembrancerlib.verification_audit import sealed_cache_dir
+
+        # Inside a nightly stage the sealed segments are the live tree's, and
+        # the stage's processes share one fold of them (GAPS G40,
+        # retrieve.sealed_cache); anywhere else this folds in-process alone.
+        base, complete = _sealed_fold_shared(
+            sealed_cache_dir(root), root, sealed, sealed_signature, cached, now_ns)
     latest = base
     for path, _entry in current:
         last = _scan_one(path)

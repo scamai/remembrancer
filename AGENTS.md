@@ -35,9 +35,9 @@ With no `config.json`, search shows no machine-written note: the verification ga
 passing verification, and without an LLM nothing is verified.
 `config.example.json` turns the gate off, so distilled notes appear as
 `proposed`. The notes `govern.py` holds, decisions among them, still wait in
-`state/approval_queue.jsonl`; v0.1 has no command to approve them (see "Approval
-and governance"), and `governance.admission_mode: automatic` shows them as
-proposed instead.
+`state/approval_queue.jsonl` until an approver decides them with
+`tools/approvals.py` (see "Approval and governance"), and
+`governance.admission_mode: automatic` shows them as proposed instead.
 
 ## Note types
 
@@ -178,7 +178,15 @@ without commas in list items, and `state: superseded` for `superseded: true`.
 
 - Trust states are `proposed` (also a note with no state), `verified` and
   `superseded`. `promote`, `demote` and `reject` in `retrieve/query.py` make the
-  moves; v0.1 has no command-line or MCP door for them.
+  moves. There is no MCP door for them.
+- `tools/approvals.py` is the operator's door to held notes: `list --as <you>`
+  shows the open items you may read, and `approve` or `reject` with `--item <id>`
+  (or `--note <name>`) decides one. It signs the transition against the exact
+  bytes the item queued, then closes the item with an `approved` or `rejected`
+  row in `state/approval_queue.jsonl`. It refuses before writing anything when
+  the identity is not an approver, cannot read the note, or the note changed
+  since it was queued. A decision runs under `state/pipeline.lock`, so during a
+  pipeline run it exits 75 (`--wait` waits instead).
 - The approver must be in `trust.approver_identities` and `identities` and hold a
   grant on the note's ACL. The signer's Ed25519 key comes from
   `REMEMBRANCER_APPROVAL_PRIVATE_KEY`, never the repository; readers verify with

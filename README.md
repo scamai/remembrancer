@@ -271,7 +271,7 @@ flowchart TD
 ## Limits of v0.1
 
 - **Git is the only source.** The event contracts for other sources ship; their connectors do not.
-- **Held notes have no approve command.** Decisions and the other notes `govern.py` holds wait in `state/approval_queue.jsonl`, out of search, and v0.1 has no command or MCP tool to approve them. To admit them as `proposed` instead, set `governance.admission_mode` to `automatic` in `config.json`.
+- **Held notes are decided from the command line only.** Decisions and the other notes `govern.py` holds wait in `state/approval_queue.jsonl`, out of search. An approver listed in `trust.approver_identities`, holding the signing key, runs `python3 tools/approvals.py list --as <you>`, then `approve` or `reject` one item ([AGENTS.md](AGENTS.md#approval-and-governance)); no MCP tool or web page does this yet. To admit held notes as `proposed` instead, set `governance.admission_mode` to `automatic` in `config.json`.
 - **Machine-written notes start `proposed`.** The example config turns off the gate that hides unverified notes (`trust.hide_verification_failures: false`); without a `config.json`, search shows no machine-written note at all. [AGENTS.md](AGENTS.md#approval-and-governance) describes verification and approval.
 - **Answers are only as good as your commit messages.** Without an LLM, a note holds its commits' subjects and the files they touched, and search ranks those words. Notes distilled from git carry no people or component tags.
 - **Tested scale:** flask's whole history, 3,834 commits once merges are skipped, became 1,588 notes in one run of 146 s with 100 MB peak memory, on a 16-core AMD Ryzen 9 7950X shared with other work. A query then took 0.3 s. Measured 2026-11-11 at flask `49943b5a`.

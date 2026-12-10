@@ -780,6 +780,54 @@ def _visible(acl: Any, grants) -> bool:
     return bool(set(acl) & grants)
 
 
+# Raw L1 events are served under their stored ACL AND the read-time sensitive
+# relabel (F6b, gap G29), so a meeting or Slack message filed before
+# ingest learned to label it ``secrets`` is narrowed without rewriting L1.
+_FAIL_CLOSED_SOURCES = frozenset({"meeting", "slack"})
+
+
+def _fail_closed_field(event: Any, name: str) -> Any:
+    return event.get(name) if isinstance(event, dict) else getattr(event, name, None)
+
+
+def _fail_closed_read_time_event_acl(event: Any) -> list:
+    """Fallback relabel when ``retrieve.event_search`` cannot be imported: every
+    meeting (by source or ``payload.kind``) and Slack event is served as
+    ``secrets``, whatever its text says."""
+    payload = _fail_closed_field(event, "payload")
+    is_meeting_kind = isinstance(payload, dict) and payload.get("kind") == "meeting"
+    if _fail_closed_field(event, "source") in _FAIL_CLOSED_SOURCES or is_meeting_kind:
+        return ["secrets"]
+    acl = _fail_closed_field(event, "acl") or []
+    return [acl] if isinstance(acl, str) else list(acl)
+
+
+def _fail_closed_event_record_visible(event: Any, grants, visible) -> bool:
+    acl = _fail_closed_field(event, "acl") or []
+    return visible(acl, grants) and visible(_fail_closed_read_time_event_acl(event), grants)
+
+
+def _load_event_acl_helpers():
+    """``(event_record_visible, read_time_event_acl)`` from retrieve.event_search,
+    or the fail-closed fallbacks above when that import fails."""
+    try:
+        from retrieve.event_search import (  # type: ignore
+            event_record_visible,
+            read_time_event_acl,
+        )
+    except Exception:
+        return _fail_closed_event_record_visible, _fail_closed_read_time_event_acl
+    return event_record_visible, read_time_event_acl
+
+
+_event_record_visible, _read_time_event_acl = _load_event_acl_helpers()
+
+
+def _event_visible(event: Any, grants) -> bool:
+    """Whether one raw event may be shown: stored ACL and read-time relabel."""
+    return _event_record_visible(event, grants, visible=_visible)
+
+
 def _status_checker_config(root: Optional[str] = None) -> dict[str, Any]:
     cfg = _load_config(root)
     checker = cfg.get("status_checker")
@@ -1388,7 +1436,7 @@ def _timeline_call(entity: str, as_identity: Optional[str], k: int,
                     or (entity and entity.lower() in text.lower()))
         if not mentions:
             continue
-        if not _visible(ev.get("acl", []), grants):
+        if not _event_visible(ev, grants):
             continue
         prov = ev.get("provenance", {})
         prov_list = [ev.get("id")] if ev.get("id") else []
@@ -1472,7 +1520,7 @@ def _do_recent_git_activity(
 
     rows: list[tuple[datetime, dict[str, Any]]] = []
     for event in _iter_events_safe(effective_root):
-        if event.get("source") != "git" or not _visible(event.get("acl", []), grants):
+        if event.get("source") != "git" or not _event_visible(event, grants):
             continue
         author = str(event.get("author") or "unknown")[:120]
         author_name = author.split("<", 1)[0].strip().lower()
@@ -1701,7 +1749,7 @@ def _evidence_visible(evidence: list, grants, corpus: dict[str, Any]) -> bool:
             if "events" not in corpus:
                 corpus["events"] = _events_by_id()
             ev = corpus["events"].get(eid)
-            if ev is None or not _visible(ev.get("acl", []), grants):
+            if ev is None or not _event_visible(ev, grants):
                 return False
     return True
 
@@ -2036,12 +2084,20 @@ def _do_confirm_answer(question: str, answer: str, citations: list[str],
                 call.refuse("unknown_citation")
                 return {"queued": False, "reason": f"refused: unknown citations {missing[:3]}"}
             grants = _grants_for(identity)
-            if any(not _visible(events[citation].acl, grants) for citation in cites):
+            if any(not _event_visible(events[citation], grants) for citation in cites):
                 call.refuse("acl")
                 return {"queued": False, "reason": "refused: citation is outside caller ACL"}
             from remembrancerlib import ACLConflict, combine_acl
             try:
-                acl = combine_acl(*(list(events[citation].acl or []) for citation in cites))
+                # The filed answer must be no wider than any citation, so it is
+                # combined over each citation's stored ACL AND its read-time
+                # relabel.  A sensitive meeting stored ``eng`` has no OR-grant
+                # that needs both, so it refuses (acl_conflict); one stored
+                # public or ``secrets`` files as ``secrets``.
+                acl = combine_acl(*(
+                    scope for citation in cites
+                    for scope in (list(events[citation].acl or []),
+                                  _read_time_event_acl(events[citation]))))
             except ACLConflict:
                 call.refuse("acl_conflict")
                 return {"queued": False,

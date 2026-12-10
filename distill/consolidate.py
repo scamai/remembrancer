@@ -388,6 +388,29 @@ def consolidate(cluster, candidates, client):
     return parse_consolidation(out, cluster, candidates)
 
 
+def consolidate_many(pairs, client, max_workers=None):
+    """``consolidate`` for several ``(cluster, candidates)`` pairs at once.
+
+    The prompts go out together through ``distill.llm.decide_many``, the
+    sanctioned bounded-concurrency path (it also re-asks a prose answer once,
+    alone).  Each envelope is validated by ``parse_consolidation`` exactly as
+    ``consolidate`` validates its own, and a call that failed answers None, as
+    it does there.  Returns one decision or None per pair, in order.
+    """
+    from distill.llm import decide_many
+    pairs = list(pairs)
+    if not pairs:
+        return []
+    jobs = [(build_prompt(cluster, candidates), CONSOLIDATION_TOOL)
+            for cluster, candidates in pairs]
+    try:
+        raws = decide_many(client, jobs, max_workers=max_workers)
+    except Exception:
+        raws = [None] * len(jobs)
+    return [parse_consolidation(raw, cluster, candidates)
+            for raw, (cluster, candidates) in zip(raws, pairs)]
+
+
 def parse_consolidation(out, cluster, candidates):
     """Validate one untrusted model envelope without performing an API call.
 

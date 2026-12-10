@@ -1,0 +1,127 @@
+# The release image: built, described by an SBOM and signed, with no secret.
+#
+# - A pull request that changes the image rehearses it: it builds the image,
+#   writes its SBOM and checks that the SBOM lists every requirement. Nothing
+#   is pushed and the job's token can only read.
+# - A published GitHub release pushes the image to the GitHub Container
+#   Registry, signs it with cosign's keyless signing and attaches its SBOM, as
+#   a signed attestation on the image and as files on the release. The registry
+#   login uses the job's own token, and the signature uses GitHub's OIDC
+#   identity for this workflow, so no key or password is stored anywhere.
+#
+# SECURITY.md says how to verify an image. Every action is pinned to a full
+# commit SHA, with its release tag in a comment; the tool versions are pinned
+# in env below. Values from the event reach the shell through env, never
+# through ${{ }} inside a script.
+name: release
+
+on:
+  release:
+    types: [published]
+  pull_request:
+    paths:
+      - .github/workflows/release.yml
+      - .dockerignore
+      - Dockerfile
+      - docker/**
+      - requirements.txt
+      - scripts/check_sbom.py
+
+permissions:
+  contents: read
+
+env:
+  SYFT_VERSION: v1.57.2
+  COSIGN_VERSION: v3.1.5
+
+jobs:
+  rehearse:
+    name: Build the image and check its SBOM
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: anchore/sbom-action/download-syft@dfcb83b97731532d72be422cbc51ee64adb6fd56 # v0.24.4
+        id: syft
+        with:
+          syft-version: ${{ env.SYFT_VERSION }}
+      - name: Build the image, write its SBOM and check it
+        env:
+          SYFT: ${{ steps.syft.outputs.cmd }}
+        run: |
+          docker build -t remembrancer:sbom .
+          "$SYFT" scan docker:remembrancer:sbom -o spdx-json=sbom.spdx.json -o cyclonedx-json=sbom.cdx.json
+          python3 scripts/check_sbom.py sbom.spdx.json requirements.txt
+
+  publish:
+    name: Publish, sign and attach the SBOM
+    if: github.event_name == 'release'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write  # attach the SBOM files to the release
+      packages: write  # push the image to ghcr.io
+      id-token: write  # cosign keyless signing with this workflow's OIDC identity
+    env:
+      TAG: ${{ github.event.release.tag_name }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - name: Name the image
+        id: image
+        run: echo "name=ghcr.io/${GITHUB_REPOSITORY,,}" >> "$GITHUB_OUTPUT"
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+      - uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        id: build
+        with:
+          context: .
+          push: true
+          tags: ${{ steps.image.outputs.name }}:${{ github.event.release.tag_name }}
+          labels: |
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            org.opencontainers.image.revision=${{ github.sha }}
+            org.opencontainers.image.version=${{ github.event.release.tag_name }}
+      - uses: anchore/sbom-action/download-syft@dfcb83b97731532d72be422cbc51ee64adb6fd56 # v0.24.4
+        id: syft
+        with:
+          syft-version: ${{ env.SYFT_VERSION }}
+      - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+        with:
+          cosign-release: ${{ env.COSIGN_VERSION }}
+      - name: Write the SBOM of the pushed image and check it
+        env:
+          SYFT: ${{ steps.syft.outputs.cmd }}
+          IMAGE: ${{ steps.image.outputs.name }}
+          DIGEST: ${{ steps.build.outputs.digest }}
+        run: |
+          "$SYFT" scan "registry:$IMAGE@$DIGEST" -o "spdx-json=remembrancer-$TAG.spdx.json" -o "cyclonedx-json=remembrancer-$TAG.cdx.json"
+          python3 scripts/check_sbom.py "remembrancer-$TAG.spdx.json" requirements.txt
+      - name: Sign the image and attest its SBOM, keyless
+        env:
+          IMAGE: ${{ steps.image.outputs.name }}
+          DIGEST: ${{ steps.build.outputs.digest }}
+        run: |
+          # By digest, never by tag: a tag can be moved to another image.
+          cosign sign --yes "$IMAGE@$DIGEST"
+          cosign attest --yes --type spdxjson --predicate "remembrancer-$TAG.spdx.json" "$IMAGE@$DIGEST"
+      - name: Verify the signature and the attestation as a user would
+        env:
+          IMAGE: ${{ steps.image.outputs.name }}
+          DIGEST: ${{ steps.build.outputs.digest }}
+        run: |
+          identity="https://github.com/$GITHUB_REPOSITORY/.github/workflows/release.yml@refs/tags/$TAG"
+          issuer=https://token.actions.githubusercontent.com
+          cosign verify --certificate-identity "$identity" --certificate-oidc-issuer "$issuer" "$IMAGE@$DIGEST" > /dev/null
+          cosign verify-attestation --type spdxjson --certificate-identity "$identity" --certificate-oidc-issuer "$issuer" "$IMAGE@$DIGEST" > /dev/null
+      - name: Attach the SBOMs and the image digest to the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          IMAGE: ${{ steps.image.outputs.name }}
+          DIGEST: ${{ steps.build.outputs.digest }}
+        run: |
+          echo "$IMAGE@$DIGEST" > "remembrancer-$TAG.digest.txt"
+          gh release upload "$TAG" --repo "$GITHUB_REPOSITORY" --clobber \
+            "remembrancer-$TAG.spdx.json" "remembrancer-$TAG.cdx.json" "remembrancer-$TAG.digest.txt"
