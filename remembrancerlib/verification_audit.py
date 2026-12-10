@@ -292,6 +292,265 @@ def segment_audit_name(index: int) -> str:
     return f"verification.{index}.jsonl"
 
 
+# ─── Sealed history seen from an isolated stage (GAPS G40) ───
+#
+# The nightly stage is a disposable clone. It receives the CURRENT segment
+# (``verification.jsonl`` + head) under the append-only copyback protocol, but
+# not the manifest or the sealed pairs: about 4.9 GB (40 pairs on 2026-12-09),
+# immutable once sealed, and on another filesystem than the stage, so a hardlink
+# is impossible and a copy per run is not worth it. Without them every verdict sealed into a segment was
+# out of view inside the stage, and each seal re-retired the same settled notes.
+#
+# Instead the runner names the live tree as the sealed-history root for exactly
+# one stage root. Readers resolve the manifest and the sealed pairs there, and
+# the current segment in the stage as before. The binding is two variables, so
+# a stage tool that reads some OTHER corpus (a scratch replay, a test fixture)
+# keeps reading that corpus's own history. Readers only ever open the live files
+# read-only; rotation (the one writer) runs on the live tree in the pre-flight,
+# under the pipeline lock this run holds for its whole duration.
+SEALED_ROOT_ENV = "REMEMBRANCER_VERIFICATION_SEALED_ROOT"
+SEALED_FOR_ENV = "REMEMBRANCER_VERIFICATION_SEALED_FOR"
+# A private directory the runner creates inside the stage workspace, where the
+# serving gate shares one verified sealed fold between the stage's processes
+# (retrieve.verification, "Stage-scoped sealed-fold cache"). Read only when the
+# binding above applies.
+SEALED_CACHE_ENV = "REMEMBRANCER_VERIFICATION_SEALED_CACHE"
+
+
+def bound_sealed_root(root: str) -> str | None:
+    """Where ``root``'s sealed history lives when the runner bound it, else ``None``.
+
+    Bound when ``REMEMBRANCER_VERIFICATION_SEALED_FOR`` names this same root (after
+    ``realpath``) and ``REMEMBRANCER_VERIFICATION_SEALED_ROOT`` names where its sealed
+    segments live. Both values must be absolute paths; anything else is ignored
+    and the root reads its own history. Callers that must tell "bound" from
+    "unbound" (the serving gate fails closed only when bound) branch on
+    ``None``, never on comparing paths.
+    """
+    source = (os.environ.get(SEALED_ROOT_ENV) or "").strip()
+    target = (os.environ.get(SEALED_FOR_ENV) or "").strip()
+    if not source or not target:
+        return None
+    if not (os.path.isabs(source) and os.path.isabs(target)):
+        return None
+    if os.path.realpath(root) != os.path.realpath(target):
+        return None
+    return source
+
+
+def sealed_history_root(root: str) -> str:
+    """The repository root whose ``state/`` holds the sealed history of ``root``:
+    the bound live tree inside a nightly stage, else ``root`` itself."""
+    return bound_sealed_root(root) or root
+
+
+def sealed_cache_dir(root: str) -> str | None:
+    """The stage's sealed-fold cache directory, only while ``root`` is bound."""
+    if bound_sealed_root(root) is None:
+        return None
+    value = (os.environ.get(SEALED_CACHE_ENV) or "").strip()
+    return value if value and os.path.isabs(value) else None
+
+
+def verification_ledger_paths(root: str) -> list[str]:
+    """Every ledger file of ``root``: sealed segments in manifest order, then current.
+
+    The order is the fold order: a later row for a note supersedes an earlier
+    one, so the current file comes last. The manifest and the sealed pairs are
+    read from :func:`sealed_history_root`; the current ledger always from
+    ``root``. Best effort, for the streaming readers (re-score, verify-notes,
+    contested labels, auto-approve, decision review): an absent or unparseable
+    manifest yields the current file alone, and a manifest row names a file only
+    when it is a sealed-segment name that exists. The serving gate
+    (``retrieve.verification``) instead fails closed on any of those.
+    """
+    state = os.path.join(os.path.abspath(root), "state")
+    sealed_state = os.path.join(os.path.abspath(sealed_history_root(root)), "state")
+    paths: list[str] = []
+    manifest = os.path.join(sealed_state, os.path.basename(SEGMENTS_RELATIVE_PATH))
+    try:
+        with open(manifest, encoding="utf-8") as handle:
+            rows = (json.load(handle) or {}).get("segments") or []
+    except (OSError, ValueError, AttributeError, TypeError):
+        rows = []
+    if isinstance(rows, list):
+        for row in rows:
+            name = row.get("name") if isinstance(row, dict) else None
+            if not isinstance(name, str) or _SEGMENT_NAME_RE.fullmatch(name) is None:
+                continue
+            candidate = os.path.join(sealed_state, name)
+            if os.path.exists(candidate):
+                paths.append(candidate)
+    current = os.path.join(state, "verification.jsonl")
+    if os.path.exists(current):
+        paths.append(current)
+    return paths
+
+
+# ─── Newest-first ledger scan for the streaming readers ───
+#
+# Each streaming reader wants the LATEST row of a few notes (or of every current
+# note), and the history is 40 sealed segments of ~118 MB, ~441k rows of ~10 KB
+# each (production, 2026-12-09). A forward pass json-decodes every row only to
+# overwrite most of them; that took 36 s over the live history. The scan below
+# walks the files and their lines newest first and decodes a line only when its
+# raw bytes may name a note still wanted, so each wanted note costs one decode.
+#
+# The prefilter is exact for any row our writers produce (``json.dumps``): a
+# top-level ``"note": "<name>"`` pair always matches ``_ROW_NOTE_PAIR_RE``, and
+# so may a nested object's ``"note"`` key -- the candidate set is a superset of
+# the row's own note name. A quote inside a JSON string is always escaped, so
+# string CONTENT can never produce a match. A line with no match therefore has
+# no string ``note`` and cannot be any wanted note's row; a match whose value
+# does not decode makes the line "unknown", and it is decoded in full.
+_ROW_NOTE_PAIR_RE = re.compile(rb'"note"[ \t\r]*:[ \t\r]*"((?:[^"\\\n]|\\[^\n])*)"')
+
+
+_NOTE_KEY = b'"note"'
+
+
+def _note_pairs(data: bytes):
+    """``_ROW_NOTE_PAIR_RE.finditer(data)``, found at memchr speed.
+
+    Every match starts with the literal ``"note"``, so ``bytes.find`` locates the
+    only places one can start and the regex is tried there alone; the regex
+    engine's own scan stops at every ``"`` of a JSON document (measured 5x
+    slower over a 118 MB segment). Non-overlapping, left to right, as finditer.
+    """
+    position = data.find(_NOTE_KEY)
+    while position >= 0:
+        match = _ROW_NOTE_PAIR_RE.match(data, position)
+        if match is None:
+            position = data.find(_NOTE_KEY, position + 1)
+            continue
+        yield match
+        position = data.find(_NOTE_KEY, match.end())
+
+
+def _decode_candidate(value: bytes) -> str:
+    """The string a matched ``"note"`` value encodes; ``ValueError`` if none."""
+    if b"\\" not in value:
+        return value.decode("utf-8")
+    decoded = json.loads(b'"' + value + b'"')
+    if not isinstance(decoded, str):
+        raise ValueError("not a string")
+    return decoded
+
+
+def ledger_line_note_candidates(raw: bytes) -> frozenset[str] | None:
+    """Every name a ``"note": "..."`` pair in one raw ledger line carries.
+
+    A superset of the row's own ``note`` when that is a string (see above);
+    empty when the line cannot be a row of any named note; ``None`` when a value
+    does not decode and the caller must decode the whole line to know.
+    """
+    names: set[str] = set()
+    for match in _note_pairs(raw):
+        try:
+            names.add(_decode_candidate(match.group(1)))
+        except (UnicodeDecodeError, ValueError):
+            return None
+    return frozenset(names)
+
+
+def _read_ledger(path: str, skip_unreadable: bool) -> bytes | None:
+    try:
+        with open(path, "rb") as handle:
+            return handle.read()
+    except OSError:
+        if skip_unreadable:
+            return None
+        raise
+
+
+def iter_ledger_lines_newest_first(paths: list[str], *, skip_unreadable: bool = False):
+    """Yield the stripped, non-blank raw lines of ``paths`` from the last line of
+    the last file back to the first line of the first file.
+
+    ``paths`` is in fold order (oldest first, as ``verification_ledger_paths``
+    returns it), so the first row met for a note is its latest. A file is read
+    only when the scan reaches it, whole (a segment is capped well below 200 MB),
+    which a caller that stops early never pays for older files. An unreadable
+    file raises ``OSError`` unless ``skip_unreadable``.
+    """
+    for path in reversed(paths):
+        data = _read_ledger(path, skip_unreadable)
+        if data is None:
+            continue
+        end = len(data)
+        while end > 0:
+            start = data.rfind(b"\n", 0, end) + 1
+            line = data[start:end].strip()
+            end = start - 1
+            if line:
+                yield line
+
+
+def _iter_candidate_lines_newest_first(paths: list[str], skip_unreadable: bool):
+    """``(line, candidates)`` newest first, for lines holding a ``"note"`` pair only.
+
+    One regex pass over each whole file finds every pair; a line without one is
+    never copied or examined (it cannot be a row of any named note).
+    ``candidates`` is ``ledger_line_note_candidates`` of the line.
+    """
+    for path in reversed(paths):
+        data = _read_ledger(path, skip_unreadable)
+        if data is None:
+            continue
+        lines: list[tuple[int, int, set[str] | None]] = []
+        for match in _note_pairs(data):
+            start = data.rfind(b"\n", 0, match.start()) + 1
+            if lines and lines[-1][0] == start:
+                line_start, line_end, names = lines[-1]
+            else:
+                line_end = data.find(b"\n", match.end())
+                line_start, line_end, names = start, (len(data) if line_end < 0 else line_end), set()
+                lines.append((line_start, line_end, names))
+            if names is None:
+                continue
+            try:
+                names.add(_decode_candidate(match.group(1)))
+            except (UnicodeDecodeError, ValueError):
+                lines[-1] = (line_start, line_end, None)
+        for line_start, line_end, names in reversed(lines):
+            line = data[line_start:line_end].strip()
+            if line:
+                yield line, (None if names is None else frozenset(names))
+
+
+def latest_ledger_rows(
+    paths: list[str], names, *, skip_unreadable: bool = False,
+) -> dict[str, dict]:
+    """The latest decodable ledger row (a dict) whose ``note`` is in ``names``.
+
+    Same result as a forward pass that json-decodes every line, skips lines that
+    do not decode or are not objects, and keeps the last row per wanted note --
+    at one decode per wanted note instead of one per row. Rows are returned
+    verbatim; the caller trims or judges them.
+    """
+    wanted = {name for name in names if isinstance(name, str)}
+    latest: dict[str, dict] = {}
+    if not wanted:
+        return latest
+    for raw, candidates in _iter_candidate_lines_newest_first(paths, skip_unreadable):
+        if candidates is not None and candidates.isdisjoint(wanted):
+            continue
+        try:
+            row = json.loads(raw.decode("utf-8"))
+        except (UnicodeDecodeError, ValueError):
+            continue
+        if not isinstance(row, dict):
+            continue
+        name = row.get("note")
+        if not isinstance(name, str) or name not in wanted:
+            continue
+        latest[name] = row
+        wanted.discard(name)
+        if not wanted:
+            break
+    return latest
+
+
 def parse_segments(raw: bytes) -> tuple[list[dict[str, Any]], bool]:
     """Strictly parse the sealed-segment manifest.
 

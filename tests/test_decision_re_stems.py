@@ -21,6 +21,7 @@ import types
 import pytest
 
 from distill import engine
+from tests.consolidation_stub import stub_consolidation
 from distill.consolidate import ConsolidationDecision
 from distill.engine import DECISION_RE, _is_durable
 from remembrancerlib import Event, append_events
@@ -150,7 +151,7 @@ def _count_consolidate_calls(monkeypatch):
     def fake(cl, cand, client):
         calls["n"] += 1
         return ConsolidationDecision(action="IGNORE")
-    monkeypatch.setattr(engine, "consolidate", fake)
+    stub_consolidation(monkeypatch, engine, fake)
     return calls
 
 

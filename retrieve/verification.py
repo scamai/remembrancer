@@ -492,7 +492,7 @@ def _cached_copy(state_key: tuple[int, int], keys: tuple):
 
 
 def _load_sealed_fold(
-    state_descriptor: int,
+    state_descriptor: int, disk_cache_dir: str | None = None,
 ) -> tuple[tuple[dict, dict, dict] | None, bool]:
     """The fold of every sealed audit segment, oldest first, each authenticated.
 
@@ -505,6 +505,9 @@ def _load_sealed_fold(
     Returns ``((statuses, fingerprints, audit_ids), True)``, folded with the same
     later-row-wins ``update`` the reader applies, or ``(None, False)`` on any
     failure.  The returned maps are private copies.
+
+    ``disk_cache_dir`` (a nightly stage only; see "Stage-scoped sealed-fold
+    cache" below) shares a miss's fold with the stage's other processes.
     """
     from remembrancerlib.verification_audit import MAX_SEGMENTS_BYTES, parse_segments
 
@@ -547,7 +550,16 @@ def _load_sealed_fold(
     hit = _cached_copy(state_key, tuple(keys))
     if hit is not None:
         return hit, True
+    if disk_cache_dir is not None:
+        return _fold_through_disk_cache(
+            disk_cache_dir, state_descriptor, rows, keys, state_key)
+    return _fold_miss(state_descriptor, rows, keys, state_key)
 
+
+def _fold_miss(
+    state_descriptor: int, rows: list[dict], keys: list[tuple], state_key: tuple[int, int],
+) -> tuple[tuple[dict, dict, dict] | None, bool]:
+    """Pass 2 of ``_load_sealed_fold``: fold what the in-process cache lacks."""
     # Pass 2, on a miss: single-flight, and only the suffix the cache lacks.
     with _miss_lock(state_key):
         hit = _cached_copy(state_key, tuple(keys))
@@ -581,6 +593,84 @@ def _load_sealed_fold(
                     tuple(verified_keys),
                     (dict(statuses), dict(fingerprints), dict(audit_ids)))
         return (statuses, fingerprints, audit_ids), True
+
+
+# ─── Stage-scoped sealed-fold cache (GAPS G40) ───
+#
+# Inside a nightly stage the sealed history is the live tree's, and each stage
+# process would fold all of it (~1 s per segment). ``retrieve.sealed_cache``
+# shares one fold between them: the record's keys are pass 1's keys, the same
+# reuse rule as the in-process cache, and only a fold that cache accepted
+# (settled, verified under exactly those keys) is ever recorded.
+_SEALED_DISK_RECORD = "verification-sealed-fold"
+
+
+def _disk_keys(state_key: tuple[int, int], keys: tuple) -> list:
+    return [list(state_key), [[name, head_id, list(audit_key), list(head_key)]
+                              for name, head_id, audit_key, head_key in keys]]
+
+
+def _fold_through_disk_cache(
+    cache_dir: str, state_descriptor: int, rows: list[dict], keys: list[tuple],
+    state_key: tuple[int, int],
+) -> tuple[tuple[dict, dict, dict] | None, bool]:
+    """``_fold_miss``, shared across the stage's processes through ``cache_dir``."""
+    from retrieve import sealed_cache
+
+    frozen = tuple(keys)
+    disk_keys = _disk_keys(state_key, frozen)
+    with sealed_cache.locked_directory(cache_dir, _SEALED_DISK_RECORD) as directory:
+        if directory is None:
+            return _fold_miss(state_descriptor, rows, keys, state_key)
+        value = sealed_cache.read_record(directory, _SEALED_DISK_RECORD, disk_keys)
+        maps = ([sealed_cache.string_map(item) for item in value]
+                if isinstance(value, list) and len(value) == 3 else None)
+        if maps is not None and all(item is not None for item in maps):
+            with _CACHE_LOCK:
+                _SEALED_CACHE[state_key] = (frozen, tuple(dict(item) for item in maps))
+            return (maps[0], maps[1], maps[2]), True
+        fold, ok = _fold_miss(state_descriptor, rows, keys, state_key)
+        if ok and fold is not None:
+            with _CACHE_LOCK:
+                cached = _SEALED_CACHE.get(state_key)
+            if cached is not None and cached[0] == frozen:
+                sealed_cache.write_record(
+                    directory, _SEALED_DISK_RECORD, disk_keys, list(cached[1]))
+        return fold, ok
+
+
+def _load_sealed_fold_for(
+    root: str, state_descriptor: int,
+) -> tuple[tuple[dict, dict, dict] | None, bool]:
+    """``_load_sealed_fold`` over the directory that holds ``root``'s sealed history.
+
+    That is ``root/state`` itself, except inside a nightly stage, whose sealed
+    segments stay on the live tree (GAPS G40; ``sealed_history_root``). The
+    live directory is opened read-only, without following a symlink, and is
+    held to the same per-file checks; a live tree with no ``state/`` fails
+    closed, because the runner named it as the holder of this history.
+    """
+    from remembrancerlib.locks import open_repository_state_directory
+    from remembrancerlib.verification_audit import bound_sealed_root, sealed_cache_dir
+
+    # ``None`` means unbound: read root's own state. Branch on that, not on a
+    # path comparison -- the fail-closed branch below applies to every bound
+    # root, even one whose live path happens to spell the same as ``root``.
+    sealed_root = bound_sealed_root(root)
+    if sealed_root is None:
+        return _load_sealed_fold(state_descriptor)
+    try:
+        sealed_descriptor, _created = open_repository_state_directory(
+            sealed_root, create=False,
+        )
+    except OSError:
+        return None, False
+    if sealed_descriptor < 0:
+        return None, False
+    try:
+        return _load_sealed_fold(sealed_descriptor, sealed_cache_dir(root))
+    finally:
+        os.close(sealed_descriptor)
 
 
 def warm_audit_caches(root: str) -> threading.Thread | None:
@@ -746,7 +836,7 @@ def _load_verification_audit(root: str) -> VerificationAudit:
                 fcntl.flock(audit_descriptor, fcntl.LOCK_UN)
             except OSError:
                 pass
-        sealed_fold, segments_ok = _load_sealed_fold(state_descriptor)
+        sealed_fold, segments_ok = _load_sealed_fold_for(root, state_descriptor)
     finally:
         if head_descriptor is not None:
             os.close(head_descriptor)

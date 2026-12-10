@@ -65,7 +65,12 @@ try:
         emit_proposals,
     )
     from distill.llm import LLMClient, llm_requirement
-    from distill.consolidate import consolidate, grounded_event_quotes
+    from distill.consolidate import (
+        build_prompt,
+        consolidate,
+        consolidate_many,
+        grounded_event_quotes,
+    )
     from remembrancerlib.source_lifecycle import (
         _record_source_retirement,
     )
@@ -101,7 +106,12 @@ except ImportError:  # pragma: no cover - script-relative fallback
         emit_proposals,
     )
     from distill.llm import LLMClient, llm_requirement
-    from distill.consolidate import consolidate, grounded_event_quotes
+    from distill.consolidate import (
+        build_prompt,
+        consolidate,
+        consolidate_many,
+        grounded_event_quotes,
+    )
     from remembrancerlib.source_lifecycle import (
         _record_source_retirement,
     )
@@ -140,8 +150,9 @@ def _cluster_govern_source(cl: "Cluster", context_dir: str) -> str | None:
 
 # Optional BM25 retrieval — degrade gracefully if module missing.
 try:
-    from retrieve.bm25 import rank as _bm25_rank
+    from retrieve.bm25 import BM25 as _BM25, rank as _bm25_rank
 except ImportError:  # pragma: no cover
+    _BM25 = None
 
     def _bm25_rank(query, docs):  # type: ignore[misc]
         return list(enumerate([0.0] * len(docs)))
@@ -4300,12 +4311,24 @@ def _apply_link(
 # ---------------------------------------------------------------------------
 
 
-def _candidates(cluster: Cluster, notes: list[Note], k: int) -> list[Note]:
+def _candidates(
+    cluster: Cluster,
+    notes: list[Note],
+    k: int,
+    *,
+    bm25_cache: "dict | None" = None,
+) -> list[Note]:
     """Top-K BM25-similar existing notes for the cluster's text.
 
     Deterministic projections and legacy dossier/initiative pages are excluded
     from the candidate pool (see `_is_distill_target` / `_match_existing`) and
     are never offered as UPDATE/LINK/SUPERSEDE targets.
+
+    ``bm25_cache`` lets several clusters ranked against the SAME unchanged
+    ``notes`` share one BM25 index per candidate pool (building it is most of
+    the cost: about 4 s on a 16k-note store).  The ranking is the same as
+    ``_bm25_rank``'s.  Valid only while no note changes, so ``run`` keeps one
+    for the planning of a single decision wave and drops it before writing.
     """
     bound = _lineage_bound_notes(cluster, notes)
     if cluster.source_lineages and not bound:
@@ -4328,8 +4351,17 @@ def _candidates(cluster: Cluster, notes: list[Note], k: int) -> list[Note]:
         + " "
         + " ".join(cluster.entities)
     )
-    docs = [f"{n.description} {n.body}" for n in notes]
-    ranked = _bm25_rank(query, docs)
+    if bm25_cache is not None and _BM25 is not None:
+        pool_key = tuple(n.name for n in notes)
+        index = bm25_cache.get(pool_key)
+        if index is None:
+            index = bm25_cache[pool_key] = _BM25(
+                [f"{n.description} {n.body}" for n in notes]
+            )
+        ranked = sorted(enumerate(index.score(query)), key=lambda p: (-p[1], p[0]))
+    else:
+        docs = [f"{n.description} {n.body}" for n in notes]
+        ranked = _bm25_rank(query, docs)
     ordered = list(bound)
     seen = {note.name for note in ordered}
     ordered.extend(
@@ -4689,6 +4721,48 @@ def _apply_decision(
 def _is_durable_cluster(cl: Cluster) -> bool:
     """True if the cluster contains at least one durable event."""
     return any(_is_durable(ev) for ev in cl.events)
+
+
+# ─── Decision waves ───
+#
+# ``run`` asks the model for up to ``distill.decision_prefetch`` cluster
+# decisions at once (one ``consolidate_many`` / ``decide_many`` batch), then
+# applies them one by one in cluster order.  A prefetched answer is used only
+# when the prompt the cluster would get NOW is byte-identical to the one sent;
+# otherwise an earlier write of the same wave changed its candidates and the
+# cluster is asked again, serially, as the one-at-a-time loop would have.  So
+# the actions are the serial loop's, and only the order of the calls changes.
+
+#: Default and ceiling of ``distill.decision_prefetch``.  1 is the serial loop.
+DECISION_PREFETCH_DEFAULT = 16
+DECISION_PREFETCH_MAX = 64
+
+
+def _decision_prefetch(cfg: dict) -> int:
+    """The configured wave ceiling, clamped to 1..DECISION_PREFETCH_MAX."""
+    raw = (cfg.get("distill") or {}).get(
+        "decision_prefetch", DECISION_PREFETCH_DEFAULT
+    )
+    try:
+        value = int(raw)
+    except (TypeError, ValueError):
+        value = DECISION_PREFETCH_DEFAULT
+    return min(DECISION_PREFETCH_MAX, max(1, value))
+
+
+def _next_wave_size(size: int, ceiling: int, prefetched: int, rejudged: int) -> int:
+    """Shrink a wave whose answers mostly went stale; grow one that wasted none.
+
+    A rejudged cluster costs two calls.  On a small or tightly related store
+    every new note enters the next clusters' candidates, so a full-size wave
+    would nearly double the calls; halving bounds that waste, and the size
+    climbs back while waves come through clean.  It never changes an action.
+    """
+    if prefetched and rejudged * 2 >= prefetched:
+        return max(1, size // 2)
+    if rejudged == 0:
+        return min(ceiling, size * 2)
+    return size
 
 
 def _is_upload_cluster(cl: Cluster) -> bool:
@@ -5444,51 +5518,115 @@ def run(
             }
         )
 
-    for cl in clusters:
+    def wants_model(cl: Cluster) -> bool:
         # LLM consolidation path for durable clusters when use_llm is True.
-        dec: Decision | None = None
-        if use_llm and (thorough or _is_durable_cluster(cl)):
-            cands = _candidates(cl, list(notes_by_name.values()), candidate_k)
-            decision = consolidate(cl, cands, client)
-            dec = (
-                _apply_decision(
-                    decision,
+        return bool(use_llm and (thorough or _is_durable_cluster(cl)))
+
+    # Decision waves (see "Decision waves" above): prefetch, then apply in order.
+    llm_stats = summary["llm_decisions"] = {
+        "waves": 0,
+        "prefetched": 0,
+        "rejudged": 0,
+        "serial": 0,
+        "replay_skipped": 0,
+    }
+    wave_ceiling = _decision_prefetch(cfg)
+    wave_size = wave_ceiling
+    cursor = 0
+    while cursor < len(clusters):
+        wave = clusters[cursor : cursor + wave_size]
+        cursor += len(wave)
+        llm_stats["waves"] += 1
+        # One snapshot for the whole wave's planning; nothing is written until
+        # every prompt of the wave has been answered.
+        plan_notes = list(notes_by_name.values())
+        plan_current = _current_distill_names(plan_notes)
+        plan_bm25: dict = {}
+        planned_prompts: list[str | None] = []
+        pairs = []
+        for cl in wave:
+            # A cluster whose provenance a current note already holds is a
+            # replay: _apply_decision answers IGNORE before it reads the
+            # decision, so the call would be thrown away.  Re-checked at apply.
+            if not wants_model(cl) or (
+                _filed_current_note(cl, plan_notes, current_names=plan_current)
+                is not None
+            ):
+                planned_prompts.append(None)
+                continue
+            cands = _candidates(cl, plan_notes, candidate_k, bm25_cache=plan_bm25)
+            planned_prompts.append(build_prompt(cl, cands))
+            pairs.append((cl, cands))
+        plan_bm25.clear()
+        prefetched = iter(consolidate_many(pairs, client) if pairs else [])
+        llm_stats["prefetched"] += len(pairs)
+        wave_rejudged = 0
+
+        for cl, planned_prompt in zip(wave, planned_prompts):
+            answer = next(prefetched) if planned_prompt is not None else None
+            dec: Decision | None = None
+            if wants_model(cl):
+                notes_now = list(notes_by_name.values())
+                if _filed_current_note(cl, notes_now) is not None:
+                    # The deterministic path below files the same replay IGNORE
+                    # that _apply_decision would have returned for any answer.
+                    llm_stats["replay_skipped"] += 1
+                else:
+                    cands = _candidates(cl, notes_now, candidate_k)
+                    if planned_prompt is not None and (
+                        build_prompt(cl, cands) == planned_prompt
+                    ):
+                        decision = answer
+                    else:
+                        # An earlier write in this wave changed this prompt (or
+                        # un-filed a planned replay): ask now, against current
+                        # truth, rather than apply a stale answer.
+                        if planned_prompt is not None:
+                            llm_stats["rejudged"] += 1
+                            wave_rejudged += 1
+                        else:
+                            llm_stats["serial"] += 1
+                        decision = consolidate(cl, cands, client)
+                    dec = (
+                        _apply_decision(
+                            decision,
+                            cl,
+                            notes_by_name,
+                            context_dir,
+                            client=client,
+                            auto_create_project=auto_create_project,
+                            allowed_targets={n.name for n in cands},
+                        )
+                        if decision
+                        else None
+                    )
+            if dec is None:
+                # Deterministic fallback (also used when use_llm is False).
+                dec = _decide_and_apply(
                     cl,
                     notes_by_name,
                     context_dir,
                     client=client,
                     auto_create_project=auto_create_project,
-                    allowed_targets={n.name for n in cands},
                 )
-                if decision
-                else None
-            )
-        if dec is None:
-            # Deterministic fallback (also used when use_llm is False).
-            dec = _decide_and_apply(
-                cl,
-                notes_by_name,
-                context_dir,
-                client=client,
-                auto_create_project=auto_create_project,
-            )
 
-        # Credibility hook (opt-in): verify a freshly written note against ITS source events,
-        # fold the verdict + contradiction + corroboration into a confidence block, re-write it.
-        # Post-write, minimal blast radius: only CREATE/UPDATE/SUPERSEDE produce a factual note;
-        # IGNORE/LINK need no fact check. A skipped verification is quality-incomplete and keeps
-        # the watermark stationary so the authenticated source cluster can be retried.
-        verify_decision(dec, cl)
+            # Credibility hook (opt-in): verify a freshly written note against ITS source events,
+            # fold the verdict + contradiction + corroboration into a confidence block, re-write it.
+            # Post-write, minimal blast radius: only CREATE/UPDATE/SUPERSEDE produce a factual note;
+            # IGNORE/LINK need no fact check. A skipped verification is quality-incomplete and keeps
+            # the watermark stationary so the authenticated source cluster can be retried.
+            verify_decision(dec, cl)
 
-        summary["actions"][dec.action] = summary["actions"].get(dec.action, 0) + 1
-        summary["decisions"].append(
-            {
-                "action": dec.action,
-                "cluster": cl.key,
-                "note": dec.note_name,
-                "detail": dec.detail,
-            }
-        )
+            summary["actions"][dec.action] = summary["actions"].get(dec.action, 0) + 1
+            summary["decisions"].append(
+                {
+                    "action": dec.action,
+                    "cluster": cl.key,
+                    "note": dec.note_name,
+                    "detail": dec.detail,
+                }
+            )
+        wave_size = _next_wave_size(wave_size, wave_ceiling, len(pairs), wave_rejudged)
 
     regen_index(context_dir)
 

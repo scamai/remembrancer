@@ -5,6 +5,7 @@ import json
 import os
 import types
 from distill import engine
+from tests.consolidation_stub import stub_consolidation
 from distill.consolidate import ConsolidationDecision
 from remembrancerlib import Event, append_events
 from tests.event_validation_helpers import guarded_run
@@ -33,7 +34,7 @@ def _count_consolidate_calls(monkeypatch):
     def fake(cl, cand, client):
         calls["n"] += 1
         return ConsolidationDecision(action="IGNORE")
-    monkeypatch.setattr(engine, "consolidate", fake)
+    stub_consolidation(monkeypatch, engine, fake)
     return calls
 
 
