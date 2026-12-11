@@ -4830,6 +4830,8 @@ class _PreparedVerification:
     #: checked" -- charging a retry attempt for the former would turn a
     #: provider outage into stuck clusters.
     model_reached: bool = True
+    #: Closed verifier reason for telemetry, independent of the write outcome.
+    reason: str | None = None
 
 
 def _verification_source_events(
@@ -4865,7 +4867,7 @@ def _prepare_verification(
     production digest can therefore fan this phase out across different notes,
     then commit every result through the serial governed write door.
     """
-    from distill.verify import verify_note
+    from distill.verify import VERIFY_OUTCOME_REASONS, verify_note
     from remembrancerlib import verification_content_fingerprint
 
     note = notes_by_name.get(note_name)
@@ -4882,11 +4884,13 @@ def _prepare_verification(
         parallel_chunks=parallel_chunks,
         outcome=outcome,
     )
+    reason = outcome.get("reason")
     return _PreparedVerification(
         note_name,
         verification_content_fingerprint(snapshot),
         vres,
         bool(outcome.get("model_reached", True)),
+        reason if reason in VERIFY_OUTCOME_REASONS else None,
     )
 
 
