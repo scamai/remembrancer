@@ -1,12 +1,15 @@
 #!/usr/bin/env python3
 """Local pipeline orchestrator — the runtime (no CI/CD). ingest -> guard -> distill."""
-import argparse, json, os, sys
+import argparse
+import json
+import os
+import sys
 from importlib.util import find_spec
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from ingest.git_events import GitConnector
 from distill import engine as distiller
 from remembrancerlib import Cursors, iter_events, pipeline_mutation_lock, regen_index
-from remembrancerlib.storage_config import event_store_target
+from remembrancerlib.storage_config import separate_event_store
 from remembrancerlib.verification_audit import rotate_verification_audit_if_full
 from tools.corpus_guard import ensure_empty_checkpoint, inspect as guard_corpus
 
@@ -54,10 +57,31 @@ def _behind_watermark(root, before):
     return [ev for ev in new if ev.id not in ahead]
 
 
+def _stored_notes(config, *, distilling):
+    """Route the entire command before any connector or file-only maintenance."""
+    retrieval = config.get("retrieval")
+    if retrieval is None:
+        return False
+    if not isinstance(retrieval, dict):
+        raise ValueError("retrieval must be an object")
+    if (retrieval.get("note_store") in (None, "", "file", "files")
+            and retrieval.get("decisions") in (None, "files")):
+        return False
+    resolve = None
+    if resolve is None:
+        raise ValueError("this build only supports file-backed notes")
+    spec = resolve(config, ".")
+    if (distilling and isinstance(spec, dict) and spec.get("backend") == "sqlite"
+            and not os.path.isfile(spec["path"])):
+        raise ValueError("initialize the note database before distilling")
+    return spec is not None
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--ingest-git", nargs="*", action="append", default=None,
-                    help="Repo paths to ingest. Bare flag (no paths) ingests the "
+                    help="Repo paths to ingest with the configured acl and git.sensitive_acl. "
+                         "Bare flag (no paths) ingests the "
                          "config.json `monorepos` via auto-maintained mirrors.")
     ap.add_argument("--no-distill", action="store_true",
                     help="Skip note generation. Use this for ingestion into a separate event store.")
@@ -66,30 +90,41 @@ def main():
                     help="Ignore distill watermark and reprocess all events.")
     args = ap.parse_args()
     config = {}
-    if args.ingest_git is not None and os.path.exists("config.json"):
+    if os.path.lexists("config.json"):
         try:
             with open("config.json", encoding="utf-8") as handle:
                 config = json.load(handle)
-        except (UnicodeError, json.JSONDecodeError):
+        except (OSError, UnicodeError, json.JSONDecodeError):
             ap.error("config.json must be a valid JSON object.")
         if not isinstance(config, dict):
             ap.error("config.json must be a JSON object.")
+    acl = config.get("acl")
+    if acl is not None and (
+        not isinstance(acl, list)
+        or any(not isinstance(label, str) or not label.strip() for label in acl)
+    ):
+        ap.error("Git acl must be a list of non-empty labels.")
     store_spec = config.get("event_store")
     separate_store = False
     if store_spec in ("file", "files"):
         store_spec = None
-    if store_spec:
+    if store_spec not in (None, ""):
         try:
-            backend, target = event_store_target(store_spec)
-            separate_store = backend != "files" or os.path.realpath(target) != os.path.realpath("events")
+            separate_store = separate_event_store(store_spec, ".")
         except (TypeError, ValueError):
             ap.error("Invalid Git event_store configuration. Check its backend and destination.")
         if separate_store and not args.no_distill:
-            ap.error("Git ingestion targets a separate event store. Distillation and search read "
+            ap.error("Git ingestion targets a separate event store. Distillation reads "
                      "the workspace events directory. Add --no-distill for ingestion only, or "
                      "select the workspace file store to produce searchable notes.")
         if separate_store and find_spec("remembrancerlib.event_store") is None:
             ap.error("This installation supports only the workspace file store for Git ingestion.")
+    try:
+        stored_notes = _stored_notes(config, distilling=not args.no_distill and not args.lint)
+    except (TypeError, ValueError):
+        ap.error("Check retrieval.note_store and retrieval.decisions. Initialize the note database first.")
+    if stored_notes and args.lint:
+        ap.error("--lint operates on Markdown files and cannot run with a note store.")
     with pipeline_mutation_lock(".", blocking=True):
         _rotate_full_audit(".")
         ensure_empty_checkpoint(".")
@@ -103,6 +138,13 @@ def main():
                     # GitConnector expects config with "repos" (list of dicts with
                     # "path"), not a bare "repo" string key — adapt accordingly.
                     repo_config = {"repos": [{"path": repo}]}
+                    # An explicit path replaces source selection only. Never
+                    # pull configured mirrors or organizations in this branch.
+                    if acl is not None:
+                        repo_config["acl"] = acl
+                    git = config.get("git")
+                    if isinstance(git, dict) and "sensitive_acl" in git:
+                        repo_config["git"] = {"sensitive_acl": git["sensitive_acl"]}
                     if store_spec:
                         repo_config["event_store"] = store_spec
                     GitConnector(repo_config, events_dir="events").run()
@@ -128,7 +170,8 @@ def main():
         if args.lint:
             from lint import engine as linter
             linter.run(root=".")
-        regen_index("context")
+        if not stored_notes:
+            regen_index("context")
     if separate_store:
         print("[run] Git ingestion complete in the configured event store (ingestion only)")
     else:

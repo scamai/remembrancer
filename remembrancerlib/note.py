@@ -772,6 +772,39 @@ def forward_link_validation_error(note: Note, notes) -> str:
     return ""
 
 
+@contextmanager
+def _write_suppressions(repo_root: str):
+    """Hold the configured tombstones stable until the Markdown rename."""
+    config = os.path.join(repo_root, "config.json")
+    try:
+        with open(config, encoding="utf-8") as handle:
+            cfg = json.load(handle)
+    except FileNotFoundError:
+        if os.path.lexists(config):
+            raise
+        cfg = {}
+    if not isinstance(cfg, dict):
+        raise ValueError("config.json must contain an object")
+    retrieval = cfg.get("retrieval")
+    if retrieval is not None and not isinstance(retrieval, dict):
+        raise ValueError("retrieval must be an object")
+    source = (retrieval or {}).get("decisions")
+    if source in (None, "files"):
+        yield load_suppressed(repo_root)
+        return
+    if source != "store":
+        raise ValueError("unknown retrieval.decisions source")
+
+    opener = None
+    if opener is None:
+        raise ValueError("this build only supports file-backed decisions")
+    store = opener(cfg, repo_root)
+    if store is None:
+        raise ValueError("store decisions require retrieval.note_store")
+    with store, store.locked_suppressions() as tombstones:
+        yield tombstones
+
+
 def write_note(
     note: Note, context_dir: str, *, _trust_capability=None,
     _retirement_capability=None, _producer_capability=None,
@@ -781,7 +814,7 @@ def write_note(
     if `note.project` is set) and return its path.
 
     Honors suppression at the WRITE choke point: if the note's name or slug is
-    tombstoned in ``state/suppressed.json`` this is a NO-OP — it returns the
+    tombstoned in the configured decision source this is a NO-OP — it returns the
     existing path (or the path it *would* have) without writing, so a distiller
     pass cannot resurrect a memory someone deleted.
     """
@@ -810,9 +843,9 @@ def write_note(
         ),
     )
 
-    with suppression_lock(repo_root):
+    with suppression_lock(repo_root), _write_suppressions(repo_root) as suppressed:
         return _write_note_under_suppression_lock(
-            note, context_dir, _trust_capability=_trust_capability,
+            note, context_dir, suppressed, _trust_capability=_trust_capability,
             _retirement_capability=_retirement_capability,
             _producer_capability=_producer_capability,
             _review_capability=_review_capability,
@@ -821,7 +854,7 @@ def write_note(
 
 
 def _write_note_under_suppression_lock(
-    note: Note, context_dir: str, *, _trust_capability=None,
+    note: Note, context_dir: str, suppressed: set[str], *, _trust_capability=None,
     _retirement_capability=None, _producer_capability=None,
     _review_capability=None, _auto_capability=None,
 ) -> str:
@@ -843,7 +876,7 @@ def _write_note_under_suppression_lock(
     path = os.path.join(domain_dir, slugify(note.name) + ".md")
 
     repo_root = os.path.dirname(os.path.abspath(context_dir))
-    if _is_suppressed(note.name, load_suppressed(repo_root)):
+    if _is_suppressed(note.name, suppressed):
         note.path = path
         return path  # tombstoned — refuse to (re)write
 
