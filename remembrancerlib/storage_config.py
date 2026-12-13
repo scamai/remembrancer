@@ -1,6 +1,7 @@
 """Resolve an event store destination without loading a storage backend."""
 from __future__ import annotations
 
+import os
 from typing import Any
 
 
@@ -29,3 +30,13 @@ def event_store_target(spec: Any, events_dir: str = "events") -> tuple[str, str]
             raise ValueError("postgres event store needs a libpq conninfo")
         return "postgres", dsn
     raise ValueError(f"unknown event store backend {backend!r}")
+
+
+def separate_event_store(spec: Any, root: str) -> bool:
+    """Compare a Git ingestion target with this workspace's guarded L1."""
+    backend, target = event_store_target(spec)
+    if backend != "files":
+        return True
+    return os.path.realpath(os.path.join(root, target)) != os.path.realpath(
+        os.path.join(root, "events")
+    )

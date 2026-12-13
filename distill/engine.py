@@ -4803,13 +4803,18 @@ def _settled_watermark(stream_events, fallback):
 
 
 def _load_config(root: str) -> dict[str, Any]:
-    """Load config.json from root; return empty dict on any error."""
+    """Only an absent configuration may select the defaults implicitly."""
     path = os.path.join(root, "config.json")
     try:
         with open(path, encoding="utf-8") as fh:
-            return json.load(fh)
-    except Exception:
+            config = json.load(fh)
+    except FileNotFoundError:
+        if os.path.lexists(path):
+            raise
         return {}
+    if not isinstance(config, dict):
+        raise ValueError("config.json must contain an object")
+    return config
 
 
 # ---------------------------------------------------------------------------
@@ -5033,7 +5038,7 @@ def run(
 
     Reads events past the `distill` watermark (or ALL events when rebuild=True),
     clusters, resolves entities, applies one action per cluster, regenerates
-    INDEX.md, and advances the watermark to the last processed event id.
+    the file or store index, and advances the watermark after publication.
 
     Args:
         root:    Remembrancer repo root directory.
@@ -5050,8 +5055,28 @@ def run(
                  watermark and be skipped. Targeted distill sidesteps that entirely.
     """
     root = os.path.abspath(root)
+    cfg = _load_config(root)
+    if cfg.get("retrieval") is not None and not isinstance(cfg["retrieval"], dict):
+        raise ValueError("retrieval must be an object")
+    retrieval = cfg.get("retrieval") or {}
+    options = (root, cfg, use_llm, rebuild, skip_machine, only_events)
+    if retrieval.get("note_store") not in (None, "", "file", "files") or retrieval.get(
+        "decisions"
+    ) not in (None, "files"):
+        workspace = None
+
+        if workspace is None:
+            raise ValueError("this build only supports file-backed distillation")
+
+        with workspace(root, cfg) as (context_dir, publish):
+            return _distill(*options, context_dir=context_dir, publish=publish)
+    return _distill(*options, context_dir=os.path.join(root, "context"))
+
+
+def _distill(
+    root, cfg, use_llm, rebuild, skip_machine, only_events, *, context_dir, publish=None
+):
     events_dir = os.path.join(root, "events")
-    context_dir = os.path.join(root, "context")
     registry_path = os.path.join(root, "registry", "customers.yml")
     # Every registry this run reads is THIS root's: the registry-type authority
     # (entities.yml and its split files) and the eng-component/initiative
@@ -5109,7 +5134,6 @@ def run(
     new_events = list(stream_events)
 
     # Read candidate_k from config.json distill.candidate_k (default 40).
-    cfg = _load_config(root)
     # Notes route by THIS root's repositories (``repo_domains``).
     _bind_repo_domains(cfg)
     verify_on: bool = bool((cfg.get("distill") or {}).get("verify"))
@@ -5295,6 +5319,15 @@ def run(
     gdrive_tombstone_events = [ev for ev in pipeline_events if _is_gdrive_tombstone(ev)]
     pipeline_events = [ev for ev in pipeline_events if not _is_gdrive_tombstone(ev)]
 
+    if publish is not None and (
+        cancelled_gcal_events or slack_tombstone_events or gdrive_tombstone_events
+    ):
+        # A private projection has no validated L1 history. Running these
+        # handlers there could downgrade a retirement to a review correction.
+        raise RuntimeError(
+            "store distillation cannot publish source retirement evidence"
+        )
+
     # Artifact events get the same dedicated-handler treatment: stable note
     # name `artifact-<slug>`, replay-safe UPDATE,
     # deterministic body — never the generic clustering path.
@@ -5302,7 +5335,10 @@ def run(
     pipeline_events = [ev for ev in pipeline_events if ev.source != "artifact"]
 
     if not new_events and not meeting_events:
-        regen_index(context_dir)
+        if publish is None:
+            regen_index(context_dir)
+        else:
+            publish()
         # `stream_last_id` is None when every record in the window is dated in
         # the future and there is no prior watermark to hold: there is nothing
         # settled to point at yet, so leave the cursor unset.
@@ -5632,7 +5668,8 @@ def run(
             )
         wave_size = _next_wave_size(wave_size, wave_ceiling, len(pairs), wave_rejudged)
 
-    regen_index(context_dir)
+    if publish is None:
+        regen_index(context_dir)
 
     if summary["verification"]["skipped"]:
         raise RuntimeError(
@@ -5640,6 +5677,8 @@ def run(
             "watermark not advanced"
         )
 
+    if publish is not None:
+        publish()
     last_id = stream_last_id
     # Targeted (upload) distill must NOT move the global watermark — it processed an
     # out-of-band subset, not the head of the stream. Nor may a pass that only

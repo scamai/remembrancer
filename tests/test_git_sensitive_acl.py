@@ -72,3 +72,82 @@ def test_git_run_reads_the_flag_from_config(tmp_path, enabled, expected):
     labels = {event.payload["subject"]: event.acl
               for event in iter_events(str(tmp_path / "events"))}
     assert labels == expected
+
+
+@pytest.mark.parametrize(
+    "visibility,expected",
+    [
+        ({}, ["eng", "eng"]),
+        ({"acl": ["team-red"]}, ["team-red", "team-red"]),
+        ({"git": {"sensitive_acl": True}}, ["eng", "secrets"]),
+        (
+            {"acl": ["team-red"], "git": {"sensitive_acl": True}},
+            ["team-red", "secrets"],
+        ),
+    ],
+)
+def test_pipeline_repo_arguments_keep_visibility_without_expanding_sources(
+    tmp_path, visibility, expected
+):
+    import json
+    import sys
+    from pathlib import Path
+
+    cli = Path(__file__).resolve().parents[1] / "scripts" / "run.py"
+    repos = []
+    for name, subject in (
+        ("detector", "feat: faster detector"),
+        ("sensitive", "fix: salary band table"),
+        ("unselected", "docs: other repo"),
+    ):
+        repo = tmp_path / name
+        _git(str(tmp_path), "init", "-q", str(repo))
+        _git(str(repo), "config", "user.name", "Test Author")
+        _git(str(repo), "config", "user.email", "author@example.invalid")
+        _git(str(repo), "commit", "--allow-empty", "-m", subject)
+        repos.append(str(repo))
+
+    work = tmp_path / "workspace"
+    work.mkdir()
+    config = {"repos": [{"path": repos[2]}], **visibility}
+    (work / "config.json").write_text(json.dumps(config))
+    args = [
+        sys.executable,
+        str(cli),
+        "--no-distill",
+        "--ingest-git",
+        repos[0],
+        "--ingest-git",
+        repos[1],
+    ]
+    for _ in range(2):
+        subprocess.run(args, cwd=work, check=True, capture_output=True, timeout=60)
+        events = list(iter_events(str(work / "events")))
+        assert len(events) == 2
+        assert {event.payload["subject"]: event.acl for event in events} == {
+            "feat: faster detector": [expected[0]],
+            "fix: salary band table": [expected[1]],
+        }
+
+
+@pytest.mark.parametrize(
+    "invalid", ["team-red", {"read": "red"}, ["team-red", 1], [" "]]
+)
+def test_invalid_git_labels_refuse_before_writes(tmp_path, invalid):
+    import json
+    import sys
+    from pathlib import Path
+
+    cli = Path(__file__).resolve().parents[1] / "scripts" / "run.py"
+    (tmp_path / "config.json").write_text(json.dumps({"acl": invalid}))
+    result = subprocess.run(
+        [sys.executable, str(cli), "--no-distill", "--ingest-git", "unused"],
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert result.returncode == 2
+    assert "Git acl" in result.stderr
+    assert "team-red" not in result.stderr
+    assert [p.name for p in tmp_path.iterdir()] == ["config.json"]
