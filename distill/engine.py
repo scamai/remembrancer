@@ -5074,9 +5074,21 @@ def run(
 
 
 def _distill(
-    root, cfg, use_llm, rebuild, skip_machine, only_events, *, context_dir, publish=None
+    root,
+    cfg,
+    use_llm,
+    rebuild,
+    skip_machine,
+    only_events,
+    *,
+    context_dir,
+    publish=None,
+    events_dir=None,
 ):
-    events_dir = os.path.join(root, "events")
+    # A worker can supply a private, corpus-guarded input projection. Keep the
+    # registry, locks and governance rooted in the actual workspace.
+    if events_dir is None:
+        events_dir = os.path.join(root, "events")
     registry_path = os.path.join(root, "registry", "customers.yml")
     # Every registry this run reads is THIS root's: the registry-type authority
     # (entities.yml and its split files) and the eng-component/initiative
