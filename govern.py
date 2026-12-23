@@ -717,11 +717,17 @@ def enqueue_for_review(note, requester: str, reason: str, root: str,
     return item_id
 
 
-def _append(root: str, rec: dict) -> None:
-    """Append one complete, durable queue event or raise without a partial row."""
+def _encode(rec: dict) -> bytes:
+    """One queue event as its ledger line."""
     payload = (json.dumps(rec, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8")
     if len(payload) > _MAX_QUEUE_LINE_BYTES:
         raise ValueError("approval queue event exceeds safety bound")
+    return payload
+
+
+def _append(root: str, rec: dict) -> None:
+    """Append one complete, durable queue event or raise without a partial row."""
+    payload = _encode(rec)
     from remembrancerlib.locks import open_repository_state_directory
 
     with _QUEUE_LOCK:
@@ -779,8 +785,8 @@ def _append(root: str, rec: dict) -> None:
             os.close(state_fd)
 
 
-def record(root: str, item_id: str, event: str, actor: str, **extra) -> None:
-    """Append a resolution event (approved/approved-auto/rejected/edited/escalated). Never rewrites."""
+def resolution(item_id: str, event: str, actor: str, **extra) -> dict:
+    """The queue event that resolves an item."""
     if (
         not isinstance(item_id, str)
         or not item_id
@@ -790,7 +796,12 @@ def record(root: str, item_id: str, event: str, actor: str, **extra) -> None:
         or not actor.strip()
     ):
         raise ValueError("invalid approval queue resolution event")
-    _append(root, {"id": item_id, "event": event, "ts": _now(), "actor": actor, **extra})
+    return {"id": item_id, "event": event, "ts": _now(), "actor": actor, **extra}
+
+
+def record(root: str, item_id: str, event: str, actor: str, **extra) -> None:
+    """Append a resolution event (approved/approved-auto/rejected/edited/escalated). Never rewrites."""
+    _append(root, resolution(item_id, event, actor, **extra))
 
 
 _RESOLVED = {"approved", "rejected", "edited"}
@@ -798,18 +809,17 @@ _RESOLVED = {"approved", "rejected", "edited"}
 _PROPOSAL_DECIDED = frozenset({"approved", "approved-auto", "rejected"})
 
 
-def _fold(root: str) -> dict[str, dict]:
-    """Fold the ledger by id: keep the enqueue record + its latest event."""
+def _queue_bytes(root: str) -> bytes:
+    """The whole ledger file, read under its lock; empty when there is none."""
     from remembrancerlib.locks import open_repository_state_directory
     from remembrancerlib.verification_audit import read_descriptor_all
 
-    items: dict[str, dict] = {}
     try:
         state_fd, _created = open_repository_state_directory(root, create=False)
     except OSError as exc:
         raise ApprovalQueueError("approval queue state directory is unsafe") from exc
     if state_fd < 0:
-        return {}
+        return b""
     try:
         try:
             queue_fd = os.open(
@@ -819,7 +829,7 @@ def _fold(root: str) -> dict[str, dict]:
                 dir_fd=state_fd,
             )
         except FileNotFoundError:
-            return {}
+            return b""
         except OSError as exc:
             raise ApprovalQueueError("approval queue is unsafe") from exc
         try:
@@ -833,9 +843,7 @@ def _fold(root: str) -> dict[str, dict]:
                     raise ApprovalQueueError(
                         "approval queue must be a private regular file"
                     )
-                raw = read_descriptor_all(queue_fd, _MAX_QUEUE_BYTES)
-                if raw and not raw.endswith(b"\n"):
-                    raise ApprovalQueueError("approval queue has a partial tail")
+                return read_descriptor_all(queue_fd, _MAX_QUEUE_BYTES)
         finally:
             try:
                 fcntl.flock(queue_fd, fcntl.LOCK_UN)
@@ -844,6 +852,18 @@ def _fold(root: str) -> dict[str, dict]:
             os.close(queue_fd)
     finally:
         os.close(state_fd)
+
+
+def _fold(root: str) -> dict[str, dict]:
+    """Fold the ledger by id: keep the enqueue record + its latest event."""
+    return fold_queue(_queue_bytes(root))
+
+
+def fold_queue(raw: bytes) -> dict[str, dict]:
+    """``_fold`` for a ledger already in memory."""
+    if raw and not raw.endswith(b"\n"):
+        raise ApprovalQueueError("approval queue has a partial tail")
+    items: dict[str, dict] = {}
     for encoded in raw.splitlines():
         if not encoded or len(encoded) > _MAX_QUEUE_LINE_BYTES:
             raise ApprovalQueueError("approval queue contains an invalid line")

@@ -5331,15 +5331,6 @@ def _distill(
     gdrive_tombstone_events = [ev for ev in pipeline_events if _is_gdrive_tombstone(ev)]
     pipeline_events = [ev for ev in pipeline_events if not _is_gdrive_tombstone(ev)]
 
-    if publish is not None and (
-        cancelled_gcal_events or slack_tombstone_events or gdrive_tombstone_events
-    ):
-        # A private projection has no validated L1 history. Running these
-        # handlers there could downgrade a retirement to a review correction.
-        raise RuntimeError(
-            "store distillation cannot publish source retirement evidence"
-        )
-
     # Artifact events get the same dedicated-handler treatment: stable note
     # name `artifact-<slug>`, replay-safe UPDATE,
     # deterministic body — never the generic clustering path.
