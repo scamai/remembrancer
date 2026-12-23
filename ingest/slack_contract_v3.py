@@ -33,6 +33,8 @@ REACTION_KEYS = frozenset({"message_ts", "name", "count"})
 DELETION_EVIDENCE_KEYS = frozenset({"kind", "code"})
 DELETION_EVIDENCE = frozenset({
     ("api-error", "message_not_found"),
+    # The error conversations.replies documents for a thread that is gone.
+    ("api-error", "thread_not_found"),
     ("source-subtype", "message_deleted"),
 })
 

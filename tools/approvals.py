@@ -109,9 +109,9 @@ def _resolve_item(items: dict[str, dict], *, item_id: str | None,
     return open_items[0], ""
 
 
-def _trust_receipt(root: str, note_name: str) -> dict:
+def _trust_receipt(root: str, note_name: str, row: dict | None = None) -> dict:
     """The signed trust-journal row the transition just appended, minus the signature."""
-    row = load_human_trust_audit(root).latest.get(note_name)
+    row = row or load_human_trust_audit(root).latest.get(note_name)
     if not isinstance(row, dict):
         return {}
     keep = ("ts", "action", "identity", "from", "to", "approval_id",
@@ -126,6 +126,10 @@ def list_items(root: str, identity: str) -> dict:
     root = os.path.abspath(root)
     if not _is_approver(identity, root):
         return _refused(f"{identity!r} is not in trust.approver_identities")
+    return _list(root, identity)
+
+
+def _list(root: str, identity: str) -> dict:
     corpus = load_notes(os.path.join(root, "context"))
     grants = Q.grants_for(identity, root)
     by_name: dict[str, list] = {}
@@ -229,7 +233,9 @@ def _decide_locked(root: str, transition, event: str, *, action: str, identity: 
         return _refused(str(result.get("reason") or "the transition did not commit"),
                         stale=bool(result.get("stale")), **receipt)
     receipt.update({"from": result.get("from"), "state": result.get("state"),
-                    "trust": _trust_receipt(root, name)})
+                    "trust": _trust_receipt(root, name, result.get("trust"))})
+    if item["id"] in result.get("queue_closed", ()):   # closed by the transition itself
+        return {**receipt, "ok": True, "status": "applied", "queue_event": event}
     try:
         govern.record(root, item["id"], event, identity, via=_VIA)
     except _APPEND_ERRORS as exc:
