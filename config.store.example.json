@@ -1,0 +1,22 @@
+{
+  "mcp": {
+    "organization": "Acme",
+    "tools": [
+      "remembrancer_search",
+      "remembrancer_get_note",
+      "remembrancer_remember",
+      "remembrancer_whoami"
+    ]
+  },
+  "event_store": "sqlite:state/events.db",
+  "retrieval": {"note_store": "sqlite:state/notes.db", "decisions": "store", "file_back": {"min_chars": 20}},
+  "identity": {"trust_caller_claims": false},
+  "identities": {
+    "dana": ["eng"],
+    "guest": []
+  },
+  "acl_defaults": {"git": ["eng"]},
+  "authored_acl": {"company": ["eng"]},
+  "governance": {"internal_domains": ["acme.example"]},
+  "trust": {"hide_verification_failures": false}
+}

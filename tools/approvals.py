@@ -42,6 +42,11 @@ or ``recovered-other``, 2 usage, 3 the signed transition committed but the
 queue could not be updated (the next ``approve``/``reject`` of the item closes
 it), 75 the pipeline is busy.
 """
+# With ``retrieval.decisions: "store"`` the notes, the queue and the trust
+# journal come from the note-version store, both steps are one database
+# transaction, and nothing under ``state/`` or ``context/`` changes. There,
+# exit 3 can also mean that only the search index is behind: the next pipeline
+# run, or ``retrieve/store_search.py refresh``, brings it up to date.
 from __future__ import annotations
 
 import argparse
@@ -119,6 +124,66 @@ def _trust_receipt(root: str, note_name: str, row: dict | None = None) -> dict:
     return {key: row.get(key) for key in keep}
 
 
+# ─── The note-version store ───
+
+def _in_store(root: str, run, *, deciding: bool = False) -> dict | None:
+    """``run(workspace, publish)`` on a private projection of the configured
+    note store, or ``None`` when this root keeps its notes in files.
+
+    The projection is the file layout, so every check below is the same code.
+    Only ``publish`` and the store's own transition write to the store."""
+    from contextlib import closing
+
+    from distill.store_writer import project_notes
+    from remembrancerlib.store.notes import NoteStoreError
+    from retrieve.store_decisions import decisions_source
+    from retrieve.store_search import open_configured_store
+
+    cfg = Q._load_config(root)
+    if not Q._note_store_configured(cfg):
+        return None
+    try:
+        in_store = decisions_source(cfg) == "store"
+        if deciding and not in_store:
+            return _refused('deciding on a stored note needs retrieval.decisions: "store"')
+        with closing(open_configured_store(cfg, root)) as store, project_notes(
+                root, cfg, store, in_store, history=None, author=_VIA) as (context, publish):
+            return run(os.path.dirname(context), publish)
+    except NoteStoreError as exc:
+        return _refused(f"note store unavailable: {exc}")
+
+
+def _store_transition(store_root: str, action: str):
+    """The store's signed transition with the signature of ``Q.promote``."""
+    from retrieve.store_decisions import transition_head
+
+    def transition(name, *, root, identity, reason, **expected) -> dict:
+        return transition_head(store_root, name, action, identity, reason=reason, via=_VIA,
+                               **expected)
+    return transition
+
+
+def _decide_in_store(root: str, event: str, **request) -> dict | None:
+    """``_decide_locked`` against the store, or ``None`` on a file root."""
+    def run(workspace, publish):
+        from remembrancerlib.store.notes import NoteStoreError
+        from retrieve.store_search import refresh
+
+        verb = {"approve": "promote", "reject": "reject"}[request["action"]]
+        result = _decide_locked(workspace, _store_transition(root, verb), event, **request)
+        try:
+            if result["status"].startswith("recovered"):
+                publish()   # the closing row, appended to the projection so far
+            elif result["status"] == "applied":
+                refresh(root)
+        except (NoteStoreError, OSError) as exc:
+            return {**result, "status": "unrecorded",
+                    "reason": f"decided, but the store is not up to date: {exc}"}
+        return result
+
+    return _in_store(root, run, deciding=True)
+
+
 # ─── List ───
 
 def list_items(root: str, identity: str) -> dict:
@@ -126,6 +191,9 @@ def list_items(root: str, identity: str) -> dict:
     root = os.path.abspath(root)
     if not _is_approver(identity, root):
         return _refused(f"{identity!r} is not in trust.approver_identities")
+    stored = _in_store(root, lambda workspace, _publish: _list(workspace, identity))
+    if stored is not None:
+        return stored
     return _list(root, identity)
 
 
@@ -175,6 +243,10 @@ def decide(root: str, *, action: str, identity: str, item_id: str | None = None,
     transition, event = _ACTIONS[action]
     try:
         with pipeline_mutation_lock(root, blocking=wait):
+            stored = _decide_in_store(root, event, action=action, identity=identity,
+                                      item_id=item_id, note=note, reason=reason)
+            if stored is not None:
+                return stored
             return _decide_locked(root, transition, event, action=action, identity=identity,
                                   item_id=item_id, note=note, reason=reason)
     except PipelineBusyError as exc:

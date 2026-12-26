@@ -5063,12 +5063,9 @@ def run(
     if retrieval.get("note_store") not in (None, "", "file", "files") or retrieval.get(
         "decisions"
     ) not in (None, "files"):
-        workspace = None
+        from distill import store_writer
 
-        if workspace is None:
-            raise ValueError("this build only supports file-backed distillation")
-
-        with workspace(root, cfg) as (context_dir, publish):
+        with store_writer.workspace(root, cfg) as (context_dir, publish):
             return _distill(*options, context_dir=context_dir, publish=publish)
     return _distill(*options, context_dir=os.path.join(root, "context"))
 

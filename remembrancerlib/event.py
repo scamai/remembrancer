@@ -330,10 +330,10 @@ def drain_spool_holding_pipeline_lock(root: str, out_dir: str, *,
         )
     finally:
         if replay_remembers:
-            _replay_queued_remembers_best_effort(root)
+            replay_queued_remembers_best_effort(root)
 
 
-def _replay_queued_remembers_best_effort(root: str) -> dict[str, int] | None:
+def replay_queued_remembers_best_effort(root: str) -> dict[str, int] | None:
     """Replay queued remember intents; a failure is logged, never raised.
 
     The replay lives in the retrieval layer (it is ``remember()``'s own body),

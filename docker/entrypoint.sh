@@ -16,6 +16,11 @@ Usage: docker compose run --rm remembrancer <command>
   mcp                    the MCP server over stdio (docker compose run --rm -T ...)
   mcp-http               the MCP server over streamable HTTP on port 8790, for a team
                          behind a reverse proxy (compose's http profile; SECURITY.md)
+  worker-init            create the two empty databases config.store.example.json names;
+                         once, before the first ingest (docs/database-worker.md)
+  worker [PATH ...]      database mode: ingest the repositories as ingest does, distill
+                         them, and repeat every REMEMBRANCER_WORKER_INTERVAL seconds
+                         (300; compose's store profile). A failed pass stops it
   doctor [--mcp|--mcp-http] [--json]
                          check Python, git, config.json and the memory folders, and
                          say how to fix what is wrong. compose needs config.json to
@@ -58,6 +63,23 @@ case "$cmd" in
   mcp-http)
     export REMEMBRANCER_MCP_TRANSPORT=http REMEMBRANCER_MCP_HOST=0.0.0.0
     exec python mcp/server.py ;;
+  worker-init)
+    exec python -m distill.store_worker --init ;;
+  worker)
+    # An ingest before worker-init would fill the databases it needs empty.
+    if [ ! -f state/git_worker.json ]; then
+      echo "The databases are not initialized. Run this once first:" >&2
+      echo "  docker compose run --rm remembrancer worker-init" >&2
+      exit 1
+    fi
+    # Between passes a stop is immediate; a pass that is cut resumes on the next.
+    trap 'exit 0' TERM INT
+    while :; do
+      python scripts/run.py --no-distill --ingest-git "$@"
+      python -m distill.store_worker
+      sleep "${REMEMBRANCER_WORKER_INTERVAL:-300}" &
+      wait $!
+    done ;;
   *)
     exec "$cmd" "$@" ;;
 esac

@@ -185,6 +185,15 @@ def _ranking_cfg(block) -> dict:
     }
 
 
+def _note_store_configured(cfg: dict) -> bool:
+    """True when ``retrieval.note_store`` opts this root into the note-version
+    store (``retrieve/store_search.py``).  Absent, null or ``"files"``
+    keeps the file-backed path below, unchanged.  Decisions kept in a store
+    also count, and so does a malformed spec: either must fail in
+    the store path, never serve files."""
+    from remembrancerlib.store.notes import note_store_mode
+
+    return note_store_mode(cfg)
 
 
 def _rank_query(query: str, rcfg: dict) -> str:
@@ -1168,6 +1177,11 @@ def search(
     root = os.path.abspath(root)
     _t0 = time.monotonic()
     cfg = _load_config(root)
+    if _note_store_configured(cfg):
+        from retrieve import store_search
+
+        return store_search.search(query, identity, k, entity, root, current_only,
+                                   verified_only, include_history, cfg=cfg)
     rcfg = _retrieval_cfg(cfg)
     pool = max(0, int(k if k is not None else rcfg["candidate_pool"]))
 
@@ -1293,6 +1307,12 @@ def search_full_scan(
     root = os.path.abspath(root)
     _t0 = time.monotonic()
     cfg = _load_config(root)
+    if _note_store_configured(cfg):
+        # The configured store is the corpus: recovery must not switch to files.
+        from retrieve import store_search
+
+        return store_search.search(query, identity, k, entity, root, current_only,
+                                   verified_only, include_history, cfg=cfg)
     rcfg = _retrieval_cfg(cfg)
     tcfg = _trust_cfg(cfg)
     pool = max(0, int(k if k is not None else rcfg["candidate_pool"]))
@@ -1427,6 +1447,10 @@ def get_note(
     """
     root = os.path.abspath(root)
     cfg = _load_config(root)
+    if _note_store_configured(cfg):
+        from retrieve import store_search
+
+        return store_search.get_note(name, identity, root, full, include_history, cfg=cfg)
     rcfg = _retrieval_cfg(cfg)
     tcfg = _trust_cfg(cfg)
     verification_audit = load_verification_audit(root)
@@ -1591,6 +1615,13 @@ def file_answer(
         return ""
     if len(answer) < fb["min_chars"]:
         return ""
+    from remembrancerlib.store.notes import writes_to_store
+
+    if writes_to_store(cfg, "file_answer"):
+        from distill.store_writer import write_in_store
+
+        return write_in_store(root, lambda stage: file_answer(
+            question, answer, source_names, root=stage, identity=identity), author=identity)
 
     sources = _file_answer_sources(source_names, identity, root)
     source_domains = {note.domain for note in sources}
@@ -1837,6 +1868,15 @@ def _transition(
 
     root = os.path.abspath(root)
     cfg = _load_config(root)
+    if _note_store_configured(cfg):
+        # The note and its trust journal would come from context/ and state/,
+        # which the store does not govern.  The store's own transition needs
+        # the reviewed version, which this signature does not carry.
+        return {"ok": False, "store_mode": True,
+                "reason": f"{action} is unavailable: config.json sets "
+                          "retrieval.note_store or retrieval.decisions; use "
+                          "retrieve.store_decisions.transition with the reviewed "
+                          "version"}
     context_dir = os.path.join(root, "context")
     notes = load_notes(context_dir)
     matches = [candidate for candidate in notes if candidate.name == name]
@@ -2077,6 +2117,7 @@ def _remember_holding_lock(
     check_only: bool = False,
     at: str | None = None,
     idem_key: str | None = None,
+    intent: str | None = None,
 ) -> str:
     """The body of :func:`remember`. The caller owns ``pipeline.lock``.
 
@@ -2089,12 +2130,15 @@ def _remember_holding_lock(
     replay). A busy call checks this before it queues, so a call that would be
     refused is still refused at once. ``at`` stamps the date the caller made
     the call rather than the replay's. ``idem_key`` goes into the audit row.
+    ``intent`` names the queue entry being replayed, and the note is named after
+    it: a replay after a crash finds the note it already wrote by that name,
+    whatever was decided about the note since.
 
-    An exact repeat matches its earlier note only on a replay (``idem_key``
-    set) or a busy call's check, and only while that note is still a pending
-    proposal: that is how a replay after a crash finds the note it already
-    wrote. A direct call keeps the strict byte match it always had, so
-    re-asserting a fact (after a rejection, say) still makes a new proposal.
+    An exact repeat matches an earlier note only on a replay (``idem_key`` set)
+    or a busy call's check, and only while that note is still a pending proposal
+    of the same person, origin and domain. A direct call keeps the strict byte
+    match it always had, so re-asserting a fact (after a rejection, say) still
+    makes a new proposal.
     """
     root = os.path.abspath(root)
     cfg = _load_config(root)
@@ -2104,6 +2148,15 @@ def _remember_holding_lock(
         return ""
     if len(fact) < fb["min_chars"]:
         return ""
+    from remembrancerlib.store.notes import writes_to_store
+
+    if writes_to_store(cfg, "remember"):
+        from distill.store_writer import write_in_store
+
+        return write_in_store(root, lambda stage: _remember_holding_lock(
+            fact, supersedes, entities, domain, identity, source, stage,
+            check_only=check_only, at=at, idem_key=idem_key, intent=intent,
+        ), author=identity, commit=not check_only)
 
     context_dir = os.path.join(root, "context")
     import govern
@@ -2118,6 +2171,17 @@ def _remember_holding_lock(
         return ""
 
     all_notes = load_notes(context_dir)
+    h = hashlib.sha1((f"{fact}\n{intent}" if intent else fact).encode()).hexdigest()
+    name = f"{slugify(supersedes) if supersedes else slugify(fact)[:48]}-{h[:12 if intent else 8]}"
+    if intent:
+        if name in load_suppressed(root):
+            return os.path.join(context_dir, f"{name}.md")      # written, then deleted
+        for written in all_notes:
+            if written.name == name:
+                if effective_state(written) == "proposed":
+                    govern.route(written, route_meta, root)     # finishes a cut-off queue row
+                return written.path
+
     target = None
     if supersedes:
         matches = [note for note in all_notes if note.name == supersedes]
@@ -2153,9 +2217,6 @@ def _remember_holding_lock(
 
     # Distinct slug: never collide with the superseded note's file (else
     # write_note would OVERWRITE the original).
-    h = hashlib.sha1(fact.encode()).hexdigest()[:8]
-    base = slugify(supersedes) if supersedes else slugify(fact)[:48]
-    name = f"{base}-{h}"
     if supersedes:
         assert slugify(name) != slugify(
             supersedes
@@ -2174,14 +2235,22 @@ def _remember_holding_lock(
 
     # write_note ends the body with a newline the fact may lack. A replay (and
     # the busy call's check, which predicts it) compares without trailing
-    # whitespace, so an intent replayed after a crash finds the note it wrote
-    # instead of adding "<name>-2". A direct call compares exactly, as before.
+    # whitespace, so a queued repeat of a pending proposal finds it instead of
+    # adding a second one. A direct call compares exactly, as before.
     replaying = check_only or idem_key is not None
 
     def _same_body(existing: str | None) -> bool:
         if replaying:
             return (existing or "").rstrip() == body.rstrip()
         return existing == body
+
+    def _same_origin(prior) -> bool:
+        origin = [f"source:{source}"] if source else []
+        return ([p for p in prior.provenance or [] if p.startswith("source:")] == origin
+                and f"by:{identity or 'unknown'}" in (prior.provenance or [])
+                and prior.domain == note_domain
+                and list(prior.acl or []) == note_acl
+                and list(prior.entities or []) == note_entities)
 
     if target is not None:
         # Do not create competing correction heads.  An exact proposed replay
@@ -2195,8 +2264,7 @@ def _remember_holding_lock(
             if (
                 candidate.state == "proposed"
                 and _same_body(candidate.body)
-                and list(candidate.acl or []) == note_acl
-                and f"by:{identity or 'unknown'}" in (candidate.provenance or [])
+                and _same_origin(candidate)
             ):
                 if check_only:
                     return "ok"
@@ -2204,29 +2272,25 @@ def _remember_holding_lock(
                 return candidate.path
             return ""
 
-    same_name = [candidate for candidate in all_notes if candidate.name == name]
-    if same_name:
-        prior = same_name[0] if len(same_name) == 1 else None
+    for prior in all_notes:
         if (
-            prior is not None
+            (replaying or prior.name == name)
             and prior.type == note_type
             and _same_body(prior.body)
             # A replay reuses only a pending proposal: a rejected or promoted
-            # note is not the one this intent wrote, so it gets "<name>-2".
+            # note is not the one this intent wrote.
             and (not replaying or effective_state(prior) == "proposed")
-            and list(prior.acl or []) == note_acl
-            and list(prior.entities or []) == note_entities
-            and f"by:{identity or 'unknown'}" in (prior.provenance or [])
+            and _same_origin(prior)
         ):
             if check_only:
                 return "ok"
             govern.route(prior, route_meta, root)
             return prior.path
-        base_name = name
-        suffix = 2
-        while any(candidate.name == name for candidate in all_notes):
-            name = f"{base_name}-{suffix}"
-            suffix += 1
+    base_name = name
+    suffix = 2
+    while any(candidate.name == name for candidate in all_notes):
+        name = f"{base_name}-{suffix}"
+        suffix += 1
 
     if check_only:
         return "ok"
@@ -2358,8 +2422,8 @@ def replay_queued_remembers(root: str = ".") -> dict:
     the identity that made the call, with the date it was made.
 
     * Written (or already there from an earlier, interrupted replay): the
-      intent is removed. :func:`remember` answers an identical replay with the
-      note it wrote, so a crash between the write and the removal adds nothing.
+      intent is removed. The note is named after the intent, so a crash between
+      the write and the removal adds nothing.
     * A gate refused it (the note it corrects was superseded meanwhile, the
       caller lost access, ``file_back`` was turned off): it moves to the
       intents' ``quarantine/`` with the reason. It never lands on its own.
@@ -2400,6 +2464,7 @@ def _replay_intents(root: str, remember_intents) -> dict:
                 intent["fact"], intent["supersedes"], intent["entities"],
                 intent["domain"], intent["identity"], intent["source"], root,
                 at=intent["at"], idem_key=intent["idem_key"],
+                intent=name.removesuffix(".json"),
             )
         except Exception as exc:  # noqa: BLE001 - one intent never blocks the rest
             print(
@@ -2416,8 +2481,9 @@ def _replay_intents(root: str, remember_intents) -> dict:
             remember_intents.quarantine_intent(
                 root, path,
                 "remember refused it at replay: file_back is off, the fact is "
-                "under min_chars, the caller may not write this ACL, or the "
-                "note it corrects is gone or no longer current",
+                "under min_chars, the caller may not write this ACL, the note it "
+                "corrects is gone or no longer current, or another correction of "
+                "it is already waiting",
             )
             quarantined += 1
     return {"landed": landed, "quarantined": quarantined, "failed": failed}
@@ -2449,6 +2515,14 @@ def create_page(
     body = body or ""
     if not title or len(body.strip()) < 40:  # a page needs a title and a real body
         return ""
+    from remembrancerlib.store.notes import writes_to_store
+
+    if writes_to_store(cfg, "create_page"):
+        from distill.store_writer import write_in_store
+
+        return write_in_store(root, lambda stage: create_page(
+            title, body, domain=domain, identity=identity, source=source,
+            entities=entities, root=stage), author=identity)
 
     context_dir = os.path.join(root, "context")
     import govern

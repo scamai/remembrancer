@@ -24,8 +24,8 @@ stage, never copied back, never published.
   replay_queued_remembers``). The run's snapshot then sees the note as live
   dirt and the same run publishes it.
 * An intent is removed only after its note is on disk. A crash in between
-  replays it again, and ``remember()`` answers an identical replay with the
-  note it already wrote.
+  replays it again, and ``remember()`` finds the note it already wrote by its
+  name, which is made from the intent's file name.
 * An intent the replay refuses (a gate said no) moves to ``quarantine/`` with
   its reason beside it. An intent that raises stays for the next run.
 

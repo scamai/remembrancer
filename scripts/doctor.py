@@ -52,6 +52,8 @@ READ_ONLY = {"registry"}      # the code only reads registry/*.yml
 CHECKPOINT = os.path.join("state", "event_validation_checkpoint.json")
 CHECKPOINT_VERSION = 1        # remembrancerlib/event.py: EVENT_CHECKPOINT_VERSION
 LOCK = os.path.join("state", "pipeline.lock")
+WORKER_PROGRESS = os.path.join("state", "git_worker.json")  # distill/store_worker.py: PROGRESS
+FILES = (None, "", "file", "files")  # the settings that keep events and notes in files
 
 
 class Report:
@@ -509,6 +511,47 @@ def check_checkpoint(report: Report) -> None:
         report.add(OK, "events", f"events/ holds {_days(stored)} and its validation checkpoint.")
 
 
+# ─── Database mode ───────────────────────────────────────────────────────────
+
+def check_store(report: Report) -> None:
+    """The worker's setup when config.json keeps events or notes in a database
+    (docs/database-worker.md). It opens no database and names no target."""
+    try:
+        with open(os.path.join(ROOT, "config.json"), encoding="utf-8") as f:
+            cfg = json.load(f)
+        retrieval = cfg.get("retrieval") or {}
+        specs = {"event_store": cfg.get("event_store"),
+                 "retrieval.note_store": retrieval.get("note_store")}
+        decisions = retrieval.get("decisions")
+    except (OSError, ValueError, RecursionError, AttributeError):
+        return  # check_config reports it
+    if specs["retrieval.note_store"] in FILES and decisions in (None, "files"):
+        return  # an event_store alone is a plain ingestion target
+    in_files = [name for name, spec in specs.items() if spec in FILES]
+    if in_files:
+        report.add(FAIL, "database", f"{' and '.join(in_files)} must also name a database: the worker "
+                   "reads events from one and writes notes to the other.",
+                   "Copy event_store and retrieval from config.store.example.json.")
+        return
+    if decisions != "store":
+        report.add(WARN, "database", 'retrieval.decisions is not "store": the worker stops at the first '
+                   "note it has to hold for approval.")
+    paths = [spec.partition(":")[2] for spec in specs.values()
+             if isinstance(spec, str) and spec.startswith("sqlite:")]
+    found = [os.path.isfile(os.path.join(ROOT, path)) for path in paths]
+    progress = os.path.isfile(os.path.join(ROOT, WORKER_PROGRESS))
+    if progress and all(found):
+        report.add(OK, "database", "the databases and the worker's checkpoint are in place.")
+    elif not progress and not any(found):
+        report.add(TODO, "database", "The databases are not initialized yet.",
+                   "Before the first ingest: docker compose run --rm remembrancer worker-init, "
+                   "or python3 -m distill.store_worker --init.")
+    else:
+        report.add(FAIL, "database", f"state/ holds only part of the databases and {WORKER_PROGRESS}, "
+                   "so the worker refuses to run.",
+                   "Restore state/ from one backup, or move it aside and run worker-init to start over.")
+
+
 def check_registry_reader(report: Report) -> None:
     """registry/*.yml needs PyYAML; without it the registry reads as empty."""
     registry = os.path.join(ROOT, "registry")
@@ -636,6 +679,7 @@ def main(argv=None) -> int:
     check_git(report)
     check_config(report, http=http)
     check_memory(report)
+    check_store(report)
     check_registry_reader(report)
     if args.mcp or http:
         check_mcp(report, http)
