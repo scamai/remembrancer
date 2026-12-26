@@ -161,6 +161,10 @@ without commas in list items, and `state: superseded` for `superseded: true`.
 - Memory is background and history: for a codebase's present state, the checkout
   beats a stale note. `retrieval.workspace_evidence` adds read-only snippets from
   configured Git workspaces, each with its own `acl`, to MCP search.
+- MCP search adds an `evidence` block. `insufficient_evidence` means no
+  single top note names everything the question names: say memory has no
+  supporting note. It compares words, so `no_gap_detected` does not mean the notes answer the question. Turn it off
+  with `retrieval.evidence_advisory: false` (`retrieve/evidence.py`).
 - When a user insists something is missing, `--insist` (MCP `remembrancer_dig`)
   returns grounded, unverified L1 candidates. `remembrancer_confirm_answer`
   queues a confirmed one with citations; `tools/fallback_queue.py
@@ -171,8 +175,11 @@ without commas in list items, and `state: superseded` for `superseded: true`.
   reads it who could not read each source; with none in common it is refused. A
   remembered note gets the labels of its domain: `authored_acl` in `config.json`
   adds to or overrides the defaults in `retrieve/query.py`, and a domain neither
-  names gets `secrets`. The writer needs one of the note's labels; an empty list
-  lets any mapped identity write it, and makes the note public.
+  names gets `secrets`. A new fact with no domain is in `company`, which the
+  example config opens to `eng`. A correction keeps the labels of the note it
+  corrects, and its domain unless one is given. The writer needs one of the
+  note's labels; an empty list makes the note public and lets any identity with
+  at least one label write it, so a guest with none cannot.
 
 ## Approval and governance
 

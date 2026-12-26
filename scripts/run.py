@@ -9,6 +9,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from ingest.git_events import GitConnector
 from distill import engine as distiller
 from remembrancerlib import Cursors, iter_events, pipeline_mutation_lock, regen_index
+from remembrancerlib.event import replay_queued_remembers_best_effort
 from remembrancerlib.storage_config import separate_event_store
 from remembrancerlib.verification_audit import rotate_verification_audit_if_full
 from tools.corpus_guard import ensure_empty_checkpoint, inspect as guard_corpus
@@ -67,10 +68,10 @@ def _stored_notes(config, *, distilling):
     if (retrieval.get("note_store") in (None, "", "file", "files")
             and retrieval.get("decisions") in (None, "files")):
         return False
-    resolve = None
-    if resolve is None:
-        raise ValueError("this build only supports file-backed notes")
-    spec = resolve(config, ".")
+    from retrieve import store_decisions, store_search
+
+    store_decisions.decisions_source(config)
+    spec = store_search.store_spec(config, ".")
     if (distilling and isinstance(spec, dict) and spec.get("backend") == "sqlite"
             and not os.path.isfile(spec["path"])):
         raise ValueError("initialize the note database before distilling")
@@ -160,6 +161,8 @@ def main():
         if not guarded["ok"]:
             raise RuntimeError("event corpus guard failed: " + "; ".join(guarded["errors"]))
         if not args.no_distill:
+            # Facts people stated while a run held the lock, before this run indexes.
+            replay_queued_remembers_best_effort(".")
             # Found before the pass below, which moves the watermark past them.
             behind = _behind_watermark(".", before) if catch_up else []
             distiller.run(root=".", rebuild=args.rebuild)

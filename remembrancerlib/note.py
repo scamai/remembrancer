@@ -795,10 +795,9 @@ def _write_suppressions(repo_root: str):
     if source != "store":
         raise ValueError("unknown retrieval.decisions source")
 
-    opener = None
-    if opener is None:
-        raise ValueError("this build only supports file-backed decisions")
-    store = opener(cfg, repo_root)
+    from retrieve.store_search import open_configured_store
+
+    store = open_configured_store(cfg, repo_root)
     if store is None:
         raise ValueError("store decisions require retrieval.note_store")
     with store, store.locked_suppressions() as tombstones:

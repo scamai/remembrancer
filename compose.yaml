@@ -24,6 +24,11 @@
 #     any other Host gets 421;
 #   - drop the caller's Authorization header: v0.1 has no token sign-in, so a
 #     request that carries one gets 401.
+#
+# The store profile runs one worker that ingests and distills on a timer, for a
+# config.json made from config.store.example.json, which keeps events and notes
+# in two SQLite databases in the state volume. Files stay the default;
+# docs/database-worker.md has the setup.
 
 x-remembrancer: &remembrancer
   build: .
@@ -52,6 +57,14 @@ services:
       REMEMBRANCER_MCP_PROXY_SECRET: ${REMEMBRANCER_MCP_PROXY_SECRET:-}
     ports:
       - "127.0.0.1:8790:8790"
+    restart: unless-stopped
+
+  worker:
+    <<: *remembrancer
+    profiles: ["store"]
+    command: ["worker"]
+    environment:
+      REMEMBRANCER_WORKER_INTERVAL: ${REMEMBRANCER_WORKER_INTERVAL:-300}
     restart: unless-stopped
 
 volumes:

@@ -1059,6 +1059,8 @@ def _fallback_load_notes(root: Optional[str] = None) -> list[Any]:
     The note half of ``remembrancer_timeline`` and the graph's evidence resolution
     read through here.  An empty list is the fail-closed answer."""
     root = os.path.abspath(root or ROOT)
+    if _note_store_mode(root):
+        return []
     try:
         from remembrancerlib import load_notes  # type: ignore
         return load_notes(os.path.join(root, "context"))
@@ -1066,6 +1068,28 @@ def _fallback_load_notes(root: Optional[str] = None) -> list[Any]:
         return []
 
 
+def _note_store_mode(root: str) -> bool:
+    """True when ``config.json`` sets ``retrieval.note_store`` or
+    ``retrieval.decisions`` (``remembrancerlib.store.notes.note_store_mode``).
+
+    The notes, tombstones, trust and verdicts then live in the note store,
+    and ``load_notes`` reads only ``context/`` and ``state/``: it would serve a
+    note the store suppressed, replaced or never held.  The readers take
+    ``_stored_corpus`` instead, and this loader gets no notes, as
+    ``retrieve.query._note_store_configured`` routes the same settings away
+    from the files."""
+    from remembrancerlib.store.notes import note_store_mode
+    return note_store_mode(_load_config(root))
+
+
+def _stored_corpus(root: str) -> Any:
+    """The note store's corpus in store mode (``store_search.load_corpus``),
+    None in files mode.  An unusable store raises: callers load it outside
+    their fail-closed ``try``, so it is an error and never an empty answer."""
+    if not _note_store_mode(root):
+        return None
+    from retrieve.store_search import load_corpus
+    return load_corpus(root, _load_config(root))
 
 
 def _fallback_search(query: str, identity: Optional[str], k: int,
@@ -1116,6 +1140,64 @@ def _slug(text: str) -> str:
 # ============================================================================ #
 #  Tool implementations (pure functions — testable without the mcp SDK)        #
 # ============================================================================ #
+def _evidence_enabled(root: str) -> bool:
+    """``retrieval.evidence_advisory`` (default on); ``false`` drops the block."""
+    retrieval = _load_config(root).get("retrieval")
+    if not isinstance(retrieval, dict):
+        return True
+    return retrieval.get("evidence_advisory", True) is not False
+
+
+def _evidence_row(item: Any, root: str) -> dict[str, Any]:
+    """Text of one caller-visible ranked note for ``retrieve.evidence.assess``.
+
+    Index entries carry no body, so the body is read from the entry's own
+    ``path`` — a note retrieval already ACL-gated for this caller — and only
+    when that path resolves inside ``<root>/context``.  A note-store row
+    (``note_version``) never reads a file, which could hold another version:
+    ``_search_evidence`` gives it the body of the version that was served.
+    """
+    def g(key: str) -> Any:
+        return item.get(key) if isinstance(item, dict) else getattr(item, key, None)
+
+    row = {key: g(key) for key in ("name", "description", "snippet",
+                                   "entities", "tags")}
+    body = g("body")
+    rel = g("path")
+    if not body and rel and isinstance(rel, str) and not g("note_version"):
+        context = os.path.realpath(os.path.join(root, "context"))
+        path = os.path.realpath(os.path.join(root, rel))
+        if path.startswith(context + os.sep):
+            # A file that cannot be read raises: the caller then gives no verdict.
+            from remembrancerlib.note import parse_frontmatter
+            with open(path, encoding="utf-8") as fh:
+                body = parse_frontmatter(fh.read())[1]
+    row["body"] = body or ""
+    return row
+
+
+def _search_evidence(query: str, pool: list[Any], root: str) -> dict[str, Any]:
+    from retrieve.evidence import EVIDENCE_ROWS, assess
+    top = pool[:EVIDENCE_ROWS]
+    stored = [item for item in top if isinstance(item, dict) and item.get("note_version")]
+    if stored:
+        from retrieve.store_search import served_bodies
+        bodies = served_bodies(root, _load_config(root), stored)
+        top = [{**item, "body": bodies[item["note_version"]["version_id"]]} for item in top]
+    return assess(query, [_evidence_row(item, root) for item in top])
+
+
+# Appended to remembrancer_search's description, so that its docstring needs no marker.
+_EVIDENCE_GUIDE = """
+        Read ``evidence.status`` before answering: ``insufficient_evidence`` means
+        nothing matched, or no single top note mentions everything the question
+        names (``evidence.unmatched``: what the closest one lacks) — say the
+        memory has no supporting note instead of answering from the related
+        rows. ``no_gap_detected`` is not proof of an answer; still cite a note
+        whose body states it.
+        """
+
+
 def _do_search(query: str, as_identity: Optional[str], k: int,
                entity: Optional[str], root: Optional[str] = None,
                include_history: bool = False,
@@ -1202,6 +1284,15 @@ def _search_call(query: str, as_identity: Optional[str], k: int,
     # is additive and must be the first lane sacrificed when the combined
     # response exceeds the cap.
     out = _trim_response(out, "results")
+    # Additive advisory computed from the same ranked, ACL-gated pool: the
+    # rows are never removed, reordered or edited by it, so it is left out when
+    # it does not fit beside them, and when the notes could not be read again.
+    # An empty recovery may be a failed one, so it is not "nothing matched".
+    if _evidence_enabled(effective_root) and (pool or not recovered):
+        try:
+            out["evidence"] = _search_evidence(query, pool, effective_root)
+        except Exception:
+            _telemetry.set_value("evidence", "unavailable")
     with _telemetry.timed("workspace_ms"):
         workspace = _do_workspace_evidence(
             query, as_identity, effective_root, include_workspace,
@@ -1220,10 +1311,12 @@ def _search_call(query: str, as_identity: Optional[str], k: int,
         workspace["partial"] = True
         out["workspace_evidence"] = workspace
     if len(json.dumps(out, default=str)) > MAX_RESPONSE_CHARS:
+        out.pop("evidence", None)
         out = _trim_response(out, "results")
     _audit("remembrancer_search", as_identity, query, out.get("returned", len(rows)),
            {"entity": entity, "total_count": out.get("total_count"),
             "include_history": bool(include_history),
+            "evidence_status": (out.get("evidence") or {}).get("status"),
             "workspace_searched": bool(workspace.get("searched")),
             "workspace_results": int(workspace.get("returned", 0) or 0),
             "workspace_partial": bool(workspace.get("partial")),
@@ -1361,6 +1454,7 @@ def _timeline_call(entity: str, as_identity: Optional[str], k: int,
     started = time.monotonic()
     _telemetry.set_value("path", "full_load")   # every note and every event
     effective_root = os.path.abspath(root or ROOT)
+    stored = _stored_corpus(effective_root)
     as_identity = _effective_identity(as_identity)   # server-side pin wins
     k = max(1, min(int(k), MAX_PAGE * 5))  # timelines may be longer than a page
     _telemetry.set_value("k", k)
@@ -1377,6 +1471,8 @@ def _timeline_call(entity: str, as_identity: Optional[str], k: int,
     # 1) Notes tagged with this entity (ACL-filtered and current by default).
     notes = (_fallback_load_notes() if root is None
              else _fallback_load_notes(effective_root))
+    if stored is not None:
+        notes = stored.notes
     try:
         from retrieve.verification import (
             load_verification_audit,
@@ -1384,6 +1480,8 @@ def _timeline_call(entity: str, as_identity: Optional[str], k: int,
             verification_gate_enabled,
         )
         verification_audit = load_verification_audit(effective_root)
+        if stored is not None:
+            verification_audit = stored.verification_audit
         gate_enabled = verification_gate_enabled(_load_config(effective_root))
         visible_notes = [
             note for note in notes
@@ -1411,6 +1509,8 @@ def _timeline_call(entity: str, as_identity: Optional[str], k: int,
             visible_notes = []
     from retrieve.maintenance import MemoryView
     memory_view = MemoryView(effective_root, _load_config(effective_root))
+    if stored is not None:
+        memory_view = stored.memory_view(effective_root, _load_config(effective_root))
     for n in visible_notes:
         if getattr(n, "name", "") in historical:
             continue
@@ -1663,6 +1763,9 @@ def _notes_by_evidence_key(grants) -> dict[str, Any]:
     from remembrancerlib import current_note_names, index_notes_by_name
 
     loaded = _fallback_load_notes()
+    stored = _stored_corpus(ROOT)
+    if stored is not None:
+        loaded = stored.notes
     try:
         index_notes_by_name(loaded, operation="MCP graph evidence resolution")
     except ValueError:
@@ -1674,6 +1777,8 @@ def _notes_by_evidence_key(grants) -> dict[str, Any]:
             verification_gate_enabled,
         )
         verification_audit = load_verification_audit(ROOT)
+        if stored is not None:
+            verification_audit = stored.verification_audit
         gate_enabled = verification_gate_enabled(_load_config())
         visible = [
             note for note in loaded
@@ -2322,6 +2427,8 @@ def _build_server(host: Optional[str] = None, port: Optional[int] = None,
         description becomes mcp.organization."""
         def _deco(fn):
             defined.append(fn.__name__)
+            if fn.__name__ == "remembrancer_search" and _evidence_enabled(ROOT):
+                fn.__doc__ = (fn.__doc__ or "").rstrip() + "\n" + _EVIDENCE_GUIDE
             if fn.__doc__:
                 fn.__doc__ = fn.__doc__.replace("{organization}", organization)
             if fn.__name__ in attended_only:

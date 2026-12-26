@@ -118,7 +118,7 @@ To mount your checkout read-only with Docker Compose, run `docker compose run --
 <details>
 <summary>Optional SQL storage for Git ingestion (source preview)</summary>
 
-Git can write raw events to SQLite or PostgreSQL. Distillation and MCP search read the file workspace. Try SQLite in a separate checkout with Git and Python 3.12 or newer.
+Git can write raw events to SQLite or PostgreSQL. To keep the notes in a database too, and distill them with a worker, follow [Run the database worker](docs/database-worker.md). Without it, distillation and MCP search read the file workspace. Try SQLite in a separate checkout with Git and Python 3.12 or newer.
 
 ```sh
 python3 ingest/git_events.py --repo ~/code/billing --event-store sqlite:billing-events.sqlite3
@@ -275,7 +275,7 @@ flowchart TD
 - **Machine-written notes start `proposed`.** The example config turns off the gate that hides unverified notes (`trust.hide_verification_failures: false`); without a `config.json`, search shows no machine-written note at all. [AGENTS.md](AGENTS.md#approval-and-governance) describes verification and approval.
 - **Answers are only as good as your commit messages.** Without an LLM, a note holds its commits' subjects and the files they touched, and search ranks those words. Notes distilled from git carry no people or component tags.
 - **Tested scale:** flask's whole history, 3,834 commits once merges are skipped, became 1,588 notes in one run of 146 s with 100 MB peak memory, on a 16-core AMD Ryzen 9 7950X shared with other work. A query then took 0.3 s. Measured 2026-11-11 at flask `49943b5a`.
-- **Memory is plain files** in `events/`, `context/`, `state/` and `registry/`, next to the code, and one pipeline runs at a time. v0.2 moves storage to a database: SQLite by default, Postgres for a team.
+- **Memory is plain files by default**, in `events/`, `context/`, `state/` and `registry/`, next to the code, and one pipeline runs at a time. Database mode is a source preview: [Run the database worker](docs/database-worker.md) keeps events and notes in SQLite.
 
 ## Get help
 

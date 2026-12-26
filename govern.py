@@ -22,6 +22,7 @@ import stat
 import threading
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
+from functools import partial
 
 _log = logging.getLogger("remembrancer.govern")
 #: What the reconcile log tells the operator to do about a decided note that is still proposed.
@@ -908,6 +909,16 @@ def fold_queue(raw: bytes) -> dict[str, dict]:
 
 def _completed_resolution(root: str, item: dict) -> dict | None:
     """Prove an audit-first trust transition already completed this item."""
+    from remembrancerlib import load_human_trust_audit, load_notes
+
+    return completed_resolution(
+        item, partial(load_human_trust_audit, root),
+        partial(load_notes, os.path.join(os.path.abspath(root), "context")))
+
+
+def completed_resolution(item: dict, load_audit, load_corpus) -> dict | None:
+    """``_completed_resolution`` over the trust audit and the notes that the
+    two callables return; each is called only when the item still needs it."""
     expected_sha = item.get("expected_existing_sha256")
     note_name = item.get("note")
     if not (
@@ -917,13 +928,9 @@ def _completed_resolution(root: str, item: dict) -> dict | None:
         and note_name
     ):
         return None
-    from remembrancerlib import (
-        human_trust_valid,
-        load_human_trust_audit,
-        load_notes,
-    )
+    from remembrancerlib import human_trust_valid
 
-    audit = load_human_trust_audit(root)
+    audit = load_audit()
     if not audit.trustworthy:
         return None
     row = audit.latest.get(note_name)
@@ -943,10 +950,7 @@ def _completed_resolution(root: str, item: dict) -> dict | None:
         or not actor
     ):
         return None
-    matches = [
-        note for note in load_notes(os.path.join(os.path.abspath(root), "context"))
-        if note.name == note_name
-    ]
+    matches = [note for note in load_corpus() if note.name == note_name]
     if len(matches) != 1 or not human_trust_valid(matches[0], audit):
         return None
     if getattr(matches[0], "state", None) != row.get("to"):
@@ -987,8 +991,13 @@ def pending(
     visible_names, newest first."""
     if reconcile:
         reconcile_completed(root)
+    return open_items(_fold(root), visible_names)
+
+
+def open_items(items: dict[str, dict], visible_names: set[str] | None = None) -> list[dict]:
+    """``pending`` for a queue already folded."""
     out = []
-    for it in _fold(root).values():
+    for it in items.values():
         if it.get("latest") not in _BINDING_OPEN:
             continue
         if visible_names is not None and it.get("note") and it["note"] not in visible_names:

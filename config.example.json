@@ -18,6 +18,8 @@
     "guest": []
   },
   "acl_defaults": {"git": ["eng"]},
+  "authored_acl": {"company": ["eng"]},
+  "retrieval": {"file_back": {"min_chars": 20}},
   "governance": {"internal_domains": ["acme.example"]},
   "trust": {"hide_verification_failures": false}
 }

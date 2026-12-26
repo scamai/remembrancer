@@ -93,7 +93,7 @@ A note's `acl` labels are matched against the grants in `config.json` → `ident
 
 ## Stores
 
-Files under `events/`, `context/`, `state/` and `registry/` by default; git events may also go to SQLite or PostgreSQL (`remembrancerlib/event_store/`).
+Files under `events/`, `context/`, `state/` and `registry/` by default; git events may also go to SQLite or PostgreSQL (`remembrancerlib/event_store/`), and so may notes, decisions and the approval queue (`remembrancerlib/store/`).
 
 | | Threat | What v0.1 does | Left open |
 |---|---|---|---|
