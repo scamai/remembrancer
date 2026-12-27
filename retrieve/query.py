@@ -2328,6 +2328,25 @@ def _remember_holding_lock(
     return path
 
 
+def why_not_saved(text: str, supersedes: str | None = None, *, root: str = ".",
+                  what: str = "fact") -> tuple[str, str]:
+    """Which gate made :func:`remember` or :func:`file_answer` return ``""``.
+
+    ``(label, sentence)``: the label for the audit log, the sentence for the
+    person. A missing and a hidden note get the same answer, so that it does
+    not tell a caller which notes exist.
+    """
+    fb = _file_back_cfg(_load_config(os.path.abspath(root)))
+    if not fb["enabled"]:
+        return "file_back_disabled", "saving is switched off here"
+    if len(text) < fb["min_chars"]:
+        return "min_chars", f"the {what} is too short (needs at least {fb['min_chars']} characters)"
+    if supersedes:
+        return "gated", ("you do not have the rights for that note, or the note to correct does not "
+                         "exist, was replaced, or already has a correction waiting")
+    return "gated", "you do not have permission to write there"
+
+
 #: What a queued reply promises. The run that next takes the lock replays the
 #: intent before its snapshot, so that same run publishes the note.
 REMEMBER_QUEUED_LANDS = "next pipeline run"
@@ -2489,6 +2508,23 @@ def _replay_intents(root: str, remember_intents) -> dict:
     return {"landed": landed, "quarantined": quarantined, "failed": failed}
 
 
+def _page_is_complete(title: str, body: str) -> bool:
+    return bool(title.strip()) and len(body.strip()) >= 40
+
+
+def why_no_page(title: str, body: str, domain: str | None = None, *, root: str = ".") -> str:
+    """The sentence for the person when :func:`create_page` returned ``""``."""
+    if not _file_back_cfg(_load_config(os.path.abspath(root)))["enabled"]:
+        return "saving is switched off here"
+    if not _page_is_complete(title or "", body or ""):
+        return "a page needs a title and at least a few sentences of body"
+    from remembrancerlib.note import VALID_DOMAINS
+
+    if (domain or "company") not in VALID_DOMAINS:
+        return "there is no such space"
+    return "you do not have permission to write there"
+
+
 @serialized_pipeline_mutation()
 def create_page(
     title: str,
@@ -2513,7 +2549,7 @@ def create_page(
         return ""
     title = (title or "").strip()
     body = body or ""
-    if not title or len(body.strip()) < 40:  # a page needs a title and a real body
+    if not _page_is_complete(title, body):
         return ""
     from remembrancerlib.store.notes import writes_to_store
 

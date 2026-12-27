@@ -165,6 +165,11 @@ def fold(edges: list[dict], decisions: list[dict], *,
             out.append(edge)
             continue
         seen.add(key)
+        # Legacy human reviews predate this ledger. Keep their authority
+        # against automated decisions while allowing a person to retract.
+        if edge.get("rule") == "reviewed" and tier(decision["by"]) < TIER_ACTOR:
+            out.append(edge)
+            continue
         if decision["op"] == "retract":
             continue
         merged = dict(edge)
