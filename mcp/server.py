@@ -660,25 +660,14 @@ def _error_outcome(exc: BaseException) -> str:
     return f"error:{type(exc).__name__}"
 
 
-def _file_back_refusal(q: Any, text: str, root: str) -> str:
-    """Which gate refused a file_answer()/remember() write that returned "".
-
-    Both return "" when `retrieval.file_back` is disabled or the text is under
-    its `min_chars`; remember() also returns "" for a caller with no grants or
-    no write grant on the destination, and for a `supersedes` target that is
-    missing, hidden, already replaced or already has a correction head: those
-    are `gated`. Read through retrieve.query's own config parser, so the label
-    cannot disagree with the gate about what the config says.
-    """
+def _file_back_refusal(q: Any, text: str, root: str, supersedes: Optional[str] = None,
+                       what: str = "fact") -> tuple[str, str]:
+    """(audit label, reason for the caller) of a file_answer()/remember() write
+    that returned "": see ``retrieve.query.why_not_saved``."""
     try:
-        file_back = q._file_back_cfg(q._load_config(root))
+        return q.why_not_saved(text, supersedes, root=root, what=what)
     except Exception:
-        return "gated"
-    if not file_back["enabled"]:
-        return "file_back_disabled"
-    if len(text) < file_back["min_chars"]:
-        return "min_chars"
-    return "gated"
+        return "gated", "the write was refused"
 
 
 class _CallAudit:
@@ -2106,8 +2095,9 @@ def _do_file_answer(question: str, answer: str, sources: list[str],
             return {"path": "", "reason": f"file_answer error: {exc}"}
 
         if not path:
-            call.refuse(_file_back_refusal(q, answer, effective_root))
-            return {"path": "", "reason": "gated: file_back disabled or answer too short"}
+            label, reason = _file_back_refusal(q, answer, effective_root, what="answer")
+            call.refuse(label)
+            return {"path": "", "reason": f"gated: {reason}"}
         call.n_results = 1
         return {"path": path}
 
@@ -2119,7 +2109,7 @@ def _do_remember(fact: str, supersedes: Optional[str], entities: Optional[list],
     """Add or edit a company memory. Wraps ``retrieve.query.remember_or_queue``.
 
     Returns ``{path, supersedes}`` on success, or ``{path: "", reason}`` when
-    gating prevents writing (file_back disabled or fact too short). While a
+    a gate refuses the write; the reason names that gate. While a
     pipeline run holds the lock it returns ``{path: "", queued: true, idem_key,
     lands: "next pipeline run", duplicate, supersedes}`` instead of an error
     (plan item 7a): the call waits on disk and that run writes and publishes it.
@@ -2155,8 +2145,9 @@ def _do_remember(fact: str, supersedes: Optional[str], entities: Optional[list],
             }
         path = result.get("path") or ""
         if not path:
-            call.refuse(_file_back_refusal(q, fact, effective_root))
-            return {"path": "", "reason": "gated: file_back disabled or fact too short"}
+            label, reason = _file_back_refusal(q, fact, effective_root, supersedes)
+            call.refuse(label)
+            return {"path": "", "reason": f"gated: {reason}"}
         call.n_results = 1
         return {"path": path, "supersedes": supersedes}
 

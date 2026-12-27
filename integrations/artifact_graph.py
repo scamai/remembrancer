@@ -18,7 +18,7 @@ from typing import Any
 # what a relation decision may name), and readers import it from here so they
 # never keep a second copy that drifts.
 from remembrancerlib.artifact_relations import RELATION_TYPES  # noqa: F401
-from remembrancerlib.artifact_relations import fold as fold_relations
+from remembrancerlib.artifact_relations import TIER_ACTOR, fold, tier
 from remembrancerlib.artifact_relations import load_decisions as load_relation_decisions
 
 GRAPH_VERSION = 1
@@ -29,6 +29,32 @@ ARTIFACT_PREFIX = "artifact:"
 # undo, so the read-side fold shields it exactly as the builder does.
 DECLARED_RULE = "manifest_declared"
 STATUS_ACCEPTED = "accepted"
+
+
+def can_auto_supersede(newer: dict, older: dict) -> bool:
+    """Only conflicting values rule out a revision. Older graphs may have neither field."""
+    for key in ("language", "artifact_type"):
+        a, b = newer.get(key), older.get(key)
+        if isinstance(a, str) and isinstance(b, str):
+            a, b = a.strip().lower(), b.strip().lower()
+            if a and b and a != b:
+                return False
+    return True
+
+
+def fold_graph_relations(edges: list[dict], decisions: list[dict], *, protected, nodes: dict) -> list[dict]:
+    """Apply the same guard to structural matches and old automated decisions on every read/build."""
+    def allowed(edge: dict) -> bool:
+        if edge.get("type") != "supersedes" or edge.get("status") != STATUS_ACCEPTED:
+            return True
+        rule = edge.get("rule") or ""
+        by = edge.get("decided_by") or rule.removeprefix("ledger:")
+        if rule in ("signals", "link_anchor") or tier(by) < TIER_ACTOR:
+            return can_auto_supersede(nodes.get(edge["from"], {}), nodes.get(edge["to"], {}))
+        return True
+
+    folded = fold(edges, decisions, protected=protected) if decisions else edges
+    return [edge for edge in folded if allowed(edge)]
 
 
 def _empty() -> dict[str, Any]:
@@ -50,12 +76,13 @@ def _fold_ledger(root: str, graph: dict[str, Any]) -> dict[str, Any]:
     """
     try:
         decisions = load_relation_decisions(root)
-        if not decisions:
-            return graph
         protected = frozenset(
             (e.get("type"), e.get("from"), e.get("to")) for e in graph["edges"]
             if e.get("rule") == DECLARED_RULE)
-        edges = fold_relations(graph["edges"], decisions, protected=protected)
+        edges = fold_graph_relations(graph["edges"], decisions, protected=protected,
+                                     nodes=graph["nodes"])
+        if not decisions and len(edges) == len(graph["edges"]):
+            return graph
     except Exception:
         return graph
     graph["edges"] = edges

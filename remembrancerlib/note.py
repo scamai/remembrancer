@@ -66,6 +66,11 @@ SOURCE_LINEAGE_RE = re.compile(
 MAX_DESCRIPTION_CHARS = 280
 
 
+#: Space of any kind, and control characters: a commit subject can hold a stray
+#: arrow key (ESC), and the write door refuses a note with one in its description.
+_NOT_IN_A_LINE_RE = re.compile(r"[\s\x00-\x1f\x7f]+")
+
+
 def concise_description(text: Any, *, fallback: str = "") -> str:
     """Normalize retrieval metadata to one bounded, non-empty line.
 
@@ -75,9 +80,9 @@ def concise_description(text: Any, *, fallback: str = "") -> str:
     the write door still rejects overlong values rather than silently hiding a
     producer bug.
     """
-    normalized = re.sub(r"\s+", " ", str(text or "")).strip()
+    normalized = _NOT_IN_A_LINE_RE.sub(" ", str(text or "")).strip()
     if not normalized:
-        normalized = re.sub(r"\s+", " ", str(fallback or "")).strip()
+        normalized = _NOT_IN_A_LINE_RE.sub(" ", str(fallback or "")).strip()
     if len(normalized) <= MAX_DESCRIPTION_CHARS:
         return normalized
     prefix = normalized[: MAX_DESCRIPTION_CHARS - 1].rstrip()
@@ -307,6 +312,10 @@ def _today() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%d")
 
 
+#: Fields that are one line of text. `[Unreleased]` there is a title in brackets,
+#: not a list with one entry.
+_TEXT_FIELDS = frozenset({"name", "title", "description", "resource"})
+
 #: One entry of a block list: `- item` (or a bare `-`), at any indentation.
 _BLOCK_ITEM_RE = re.compile(r"\s*-(?:\s+(.*))?")
 
@@ -350,7 +359,7 @@ def parse_frontmatter(text: str) -> tuple[dict[str, Any], str]:
             continue
         k, v = line.split(":", 1)
         v = v.strip()
-        if v.startswith("[") and v.endswith("]"):
+        if v.startswith("[") and v.endswith("]") and k.strip() not in _TEXT_FIELDS:
             v = [item for item in map(_list_item, v[1:-1].split(",")) if item]
         elif not v and not line[:1].isspace():
             list_key = k.strip()
