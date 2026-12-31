@@ -1,7 +1,7 @@
 """Entity resolution — the customer-360 axis (a note's `entities`).
 
-The customer registry (registry/customers.yml) is the ENTITY authority, exactly
-as policy/governance.yml is the ACL authority. We resolve mentions / email
+The customer registry (registry/customers.yml) is the ENTITY authority, as
+config.json is the ACL authority. We resolve mentions / email
 addresses / Drive folders / Slack channels in an event's text+provenance to a
 stable `customer:<slug>` id — deterministically, never by guess — so "Acme",
 "Acme Corp" and @acme.com all collapse to one entity.

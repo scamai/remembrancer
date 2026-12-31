@@ -2,7 +2,7 @@
 
 Defines the two record types (Event, Note), the append-only event store,
 the note/frontmatter/index helpers, the per-source watermark cursor, and the
-governance-driven ACL labeler. Stdlib-only (PyYAML optional for governance.yml).
+ACL labeler. Stdlib-only (PyYAML optional for policy/governance.yml).
 
 Modules build on THIS; they never re-implement the schema.
 """
