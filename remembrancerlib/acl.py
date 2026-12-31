@@ -1,16 +1,24 @@
-"""The ACL / domain labeler — governance is the single labeling authority.
+"""The ACL / domain labeler.
 
 At ingest, every event must be assigned a `domain` (which context/ folder it
-distills into) and an `acl` (who may see it). Rather than hand-config per source,
-we read the org's own policy/governance.yml so Remembrancer's security boundary == the
-org's governance boundary, defined once:
+distills into, the connector's hint) and an `acl` (who may see it):
 
-    never_public  -> acl == ['secrets']                   (sensitive material)
+    config.json acl_defaults -> the source's own label
+
+A deployment may add policy/governance.yml with two lists at its top level, and
+they win over the default:
+
+    never_public     -> acl == ['secrets']
     public_allowlist -> acl == []                         (world-readable)
-    otherwise     -> per-source default from config.json acl_defaults
 
-If governance.yml is absent (e.g. local dev), fall back to config defaults so the
-pipeline still runs. PyYAML is used if available; otherwise a tiny line parser.
+`never_public` HERE means "only `secrets` holders read it". That is not what an
+organisation's list of repositories that must never be made public says: such a
+list decides about the outside and says nothing about who may read a repository
+inside. Do not copy that list into this file.
+
+Without the file the defaults apply. A file that is there but holds neither list
+at its top level is an error: it once meant "label nothing" without a word.
+PyYAML is used if available; otherwise a tiny line parser.
 """
 from __future__ import annotations
 
@@ -96,6 +104,10 @@ except Exception:
     _HAVE_YAML = False
 
 
+class GovernanceError(ValueError):
+    """policy/governance.yml is there but holds no labeling list."""
+
+
 def _load_yaml_lists(path: str) -> dict[str, list[str]]:
     """Load a governance.yml that contains top-level lists like
     `never_public:` / `public_allowlist:` with `- name` items. Returns name->list."""
@@ -126,6 +138,9 @@ class Labeler:
                 self.cfg = json.load(f)
         self.acl_defaults: dict[str, list[str]] = self.cfg.get("acl_defaults", {})
         gov = _load_yaml_lists(governance_path)
+        if os.path.exists(governance_path) and not {"never_public", "public_allowlist"} & gov.keys():
+            raise GovernanceError(
+                f"{governance_path} has no never_public or public_allowlist list at its top level")
         self.never_public = set(gov.get("never_public", []))
         self.public_allowlist = set(gov.get("public_allowlist", []))
 
