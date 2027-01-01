@@ -27,6 +27,7 @@ import sys
 sys.dont_write_bytecode = True  # a check must not leave __pycache__ behind
 
 import argparse  # noqa: E402
+import glob  # noqa: E402
 import importlib.metadata  # noqa: E402
 import importlib.util  # noqa: E402
 import json  # noqa: E402
@@ -513,6 +514,24 @@ def check_checkpoint(report: Report) -> None:
 
 # ─── Database mode ───────────────────────────────────────────────────────────
 
+def _postgres(spec) -> bool:
+    backend = spec.get("backend") if isinstance(spec, dict) else str(spec).partition(":")[0]
+    return str(backend).lower() in ("postgres", "postgresql", "pg")
+
+
+def _has_psql(spec) -> bool:
+    """Mirror find_pg_binary without importing the project or starting a client."""
+    local = spec.get("bin_dir") if isinstance(spec, dict) else None
+    locations = [local, os.environ.get("REMEMBRANCER_PG_BIN_DIR")]
+    locations.extend(glob.glob("/usr/lib/postgresql/*/bin"))
+    for directory in locations:
+        if isinstance(directory, str) and directory:
+            path = os.path.join(directory, "psql")
+            if os.path.isfile(path) and os.access(path, os.X_OK):
+                return True
+    return shutil.which("psql") is not None
+
+
 def check_store(report: Report) -> None:
     """The worker's setup when config.json keeps events or notes in a database
     (docs/database-worker.md). It opens no database and names no target."""
@@ -525,6 +544,11 @@ def check_store(report: Report) -> None:
         decisions = retrieval.get("decisions")
     except (OSError, ValueError, RecursionError, AttributeError):
         return  # check_config reports it
+    postgres = [spec for spec in specs.values() if _postgres(spec)]
+    if not all(_has_psql(spec) for spec in postgres):
+        report.add(FAIL, "database", "PostgreSQL needs the psql client.",
+                   "Install postgresql-client or set REMEMBRANCER_PG_BIN_DIR to its bin folder.")
+        return
     if specs["retrieval.note_store"] in FILES and decisions in (None, "files"):
         return  # an event_store alone is a plain ingestion target
     in_files = [name for name, spec in specs.items() if spec in FILES]
@@ -540,7 +564,9 @@ def check_store(report: Report) -> None:
              if isinstance(spec, str) and spec.startswith("sqlite:")]
     found = [os.path.isfile(os.path.join(ROOT, path)) for path in paths]
     progress = os.path.isfile(os.path.join(ROOT, WORKER_PROGRESS))
-    if progress and all(found):
+    if progress and all(found) and postgres:
+        report.add(OK, "database", "Worker checkpoint and psql found. PostgreSQL databases not checked.")
+    elif progress and all(found):
         report.add(OK, "database", "the databases and the worker's checkpoint are in place.")
     elif not progress and not any(found):
         report.add(TODO, "database", "The databases are not initialized yet.",

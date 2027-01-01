@@ -9,7 +9,7 @@ FROM python:3.12-slim
 # safe.directory: a repository you mount for ingest belongs to your user, not
 # to the image's; without it git refuses to read it.
 RUN apt-get update \
- && apt-get install -y --no-install-recommends git \
+ && apt-get install -y --no-install-recommends git postgresql-client \
  && rm -rf /var/lib/apt/lists/* \
  && git config --system --add safe.directory '*'
 

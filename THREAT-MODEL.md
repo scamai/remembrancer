@@ -73,7 +73,7 @@ The git connector (`ingest/git_events.py`) reads commit metadata; `scripts/impor
 | T | An import escapes its source directory | The importer refuses symlinks in the source directory and path, files over 256 KiB, and non-UTF-8 files. | |
 | R | Where a note came from | Every event keeps its source id and the note cites it; replaying a source adds nothing twice. | |
 | I | A credential committed to a repository is copied into memory | Credential-shaped strings are redacted when events are written (`remembrancerlib/redact.py`). | Redaction is pattern-based and misses secrets that look like ordinary words. Events written before a pattern existed keep their text. |
-| I | Sensitive text lands under a wide label | The importer requires an upload ACL that includes `secrets` for text matching the sensitivity rule. For git the same rule is **off by default** and turned on with `git.sensitive_acl: true`. | The README says git applies it whatever the default; the code does not. Open item 1. |
+| I | Sensitive text lands under a wide label | The importer requires an upload ACL that includes `secrets` for text matching the sensitivity rule. For git the same rule is **off by default** and turned on with `git.sensitive_acl: true`. | The rule is a fixed list of words and misses other wording. Turned on, it labels new commits only, and `ingest/git_events.py --repo` does not read the setting. |
 | D | A huge repository or history | Each git subprocess has a timeout; a failed org listing is reported, not read as empty. | No cap on the number of commits per run. |
 | E | A repository URL or org name in `config.json` passes options to git | `config.json` is operator input and trusted. | URLs are not checked for a leading `-`. Open item 4. |
 
@@ -128,7 +128,7 @@ Data leaves only through paths the operator sets up.
 |---|---|---|---|
 | S | A look-alike image | Images are signed with cosign keyless signing: the certificate names this repository's release workflow and tag, issued for GitHub's OIDC token. [SECURITY.md](SECURITY.md#verify-a-release-image) shows the check. | Users who do not verify get no protection. |
 | T | A moved tag or swapped image | The image is signed and verified by digest, and the digest is attached to the release. | |
-| T | A compromised action | Every action in the release workflow is pinned to a full commit SHA; cosign and syft versions are pinned. | `ci.yml` uses major-version tags. Its token can only read. Open item 5. |
+| T | A compromised action | Every action in both workflows is pinned to a full commit SHA; cosign and syft versions are pinned. The token of `ci.yml` can only read. | |
 | R | Which build produced an image | The signature is logged in the public Sigstore transparency log; the image carries its source and revision labels. | |
 | I | A secret baked into the image | The build context excludes `config.json`, `.env` and memory (`.dockerignore`). No secret exists in the workflow to leak. | |
 | D | A dependency is yanked or a registry is down | | The image pins Python 3.12 but resolves requirements by range at build time. Open item 6. |
@@ -138,11 +138,13 @@ The SBOM (SPDX and CycloneDX, written by syft) is checked by `scripts/check_sbom
 
 ## Open items
 
-1. **Git sensitivity rule is off by default, but the README says otherwise.** Either turn it on for git or correct the README's "Who sees what".
+A closed item keeps its number.
+
+1. **Closed: the README said that the git sensitivity rule is always on.** It is off by default, and the README's "Who sees what" now says so.
 2. **No deny-by-default for unlabelled notes.** Consider a config switch that hides notes without a label from anonymous callers.
 3. **Events are not tamper-evident.** Consider hash-chaining event files or signing each day's file.
 4. **Repository URLs from `config.json` are passed to git unchecked.** Refuse a URL or org name that starts with `-`.
-5. **`ci.yml` pins actions by major version.** Pin them by commit SHA, as the release workflow does.
+5. **Closed: `ci.yml` pinned actions by major version.** It pins them by commit SHA, as the release workflow does.
 6. **Image dependencies resolve by range.** Build from a lock file with hashes so an SBOM describes a reproducible set.
 7. **No rate limiting.** Document proxy limits for the HTTP transport, or add a per-identity limit.
 8. **External review.** v1.0 waits on an outside review of this model and on fixes for every high or critical finding.

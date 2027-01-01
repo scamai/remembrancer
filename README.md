@@ -217,7 +217,7 @@ The server offers the tools that `mcp.tools` in `config.json` lists. The example
 - Every event and note carries access labels (`acl`). A caller reads a note when they hold **any one** of its labels.
 - `identities` in `config.json` gives each identity its labels. In the example, `dana` holds `eng` and `guest` holds none.
 - A note with no label is public: every caller reads it, an anonymous one too.
-- Commit text that looks sensitive, such as pay, legal privilege, immigration or bank details, is labelled `secrets` at ingest, whatever the default. Grant `secrets` only to people who may read that.
+- A commit gets the ordinary labels even when it looks sensitive: the check is off by default. With `git.sensitive_acl: true` in `config.json`, a new commit gets the label `secrets` instead when its subject or file names hold a word from a fixed list, such as "salary", "immigration" or "bank account". Commits already ingested keep their labels, and `ingest/git_events.py --repo` does not read this setting. Grant `secrets` only to people who may read that.
 - Over stdio the identity comes from `REMEMBRANCER_IDENTITY`; over HTTP your reverse proxy sets it. A caller's own claim is ignored unless `identity.trust_caller_claims` is `true`.
 - The query CLI without `--as` runs as the local operator and reads every note. Anyone who can run it can read the files anyway.
 - The server records each tool call, with the caller and their question, in `state/mcp_audit.jsonl`. Set `REMEMBRANCER_AUDIT_LOG` to `off` to keep no record, or to a path to keep it elsewhere.
